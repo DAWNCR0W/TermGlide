@@ -25,19 +25,37 @@ CLI/config -> isolated Chrome process -> loopback CDP -> PNG/DOM/text/accessibil
 1. The CLI resolves configuration, URL/search input, renderer, terminal geometry, and limits.
 2. `tg-browser` discovers or validates a local executable and launches it with a unique temporary
    profile and an ephemeral loopback debugging port.
-3. `tg-network` attaches to the first page target and performs bounded CDP requests.
-4. Chrome screenshots are decoded and projected by `tg-terminal`; interactive input is translated
+3. The browser connection uses a flattened CDP session for each open page.
+4. The terminal renderer projects Chrome frames while the input adapter translates events
    back into CDP keyboard, mouse, wheel, focus, and resize operations.
 5. The CDP connection, Chrome process, temporary profile, and terminal state are cleaned up on every
    exit path. Combined operation/cleanup failures retain both causes.
 
 ## Live views
 
-The final terminal row belongs to the controls. Frame projection and pointer translation
-use the same remaining rows. A burst of keystrokes can share a screenshot. Follow-up
-captures start at 80 ms and back off to one second while the image is static. Unchanged
-frames generate no terminal output. The loop also drains page events to track top-level
-navigation and bound the number of queued notifications.
+The empty start prompt is local. Once a page is requested, all tabs share the same isolated
+Chrome process tree. Additional command-line URLs start as pending tabs. Each gets a page
+target on first activation. Chrome retains the DOM and navigation history. TermGlide stores
+local panels and zoom per tab, and only the active tab owns a frame cache. Tab discovery
+tracks changes in page targets, including popups. The active tab’s status row and the
+optional tab strip are excluded from pointer translation and projection.
+
+The real terminal path starts with a PNG capture and subscribes to Chrome compositor
+events for the foreground page. Frames are acknowledged on the corresponding CDP
+session. The stream stops on tab switches, focus loss and local panels. Queued frames
+from a stopped stream are discarded. A bounded screenshot loop with idle backoff is
+available for Chrome versions that reject streaming and for injected event streams.
+Identical small PNG payloads skip decoding. Larger images use cell or pixel comparisons.
+
+- **Hybrid** measures visible text in Chrome, overlays printable graphemes on the projected
+  cells, reduces colors for the terminal and sends only changed cell runs. The text layer
+  avoids editable content and falls back to graphics when runs collide or do not fit.
+- **Kitty and Sixel** partition the viewport into at most 32 bands aligned with cell rows.
+  The renderer compares decoded pixels against the previous frame. Kitty uses separate
+  image IDs for changed bands. Sixel emits changed bands at absolute positions and uses
+  one shared palette on a full refresh. On exit, Kitty frees only TermGlide’s placements.
+- **One-shot ANSI images** use a single transfer. Kitty reuses Chrome’s encoded PNG.
+  Sixel decodes the image, selects a palette and run-length encodes its color planes.
 
 The address bar, reader, link picker and help consume their own input locally. The page
 keeps running behind these views. Returning to graphics invalidates the previous cell

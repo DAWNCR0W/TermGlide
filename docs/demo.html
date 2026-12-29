@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TermGlide field guide</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #101820; color: #edf5f1; font: 16px/1.5 system-ui, sans-serif }
+  header, footer, .horizon { display: flex; align-items: center; justify-content: space-between }
+  header { padding: 14px 5%; border-bottom: 1px solid #41505a }
+  main { margin: 28px 5% }
+  h1 { margin: 16px 0 12px; font-size: clamp(22px, 4vw, 40px); line-height: 1.2 }
+  p { color: #c9d9dd; margin: 12px 0 }
+  a { color: #86e7cd; text-decoration: none }
+  a:hover, a:focus { text-decoration: underline }
+  strong, code { color: #86e7cd; font: bold 16px monospace }
+  svg { display: block; width: 100%; height: clamp(84px, 25vh, 240px); margin: 20px 0 22px }
+  footer { margin: 24px 0 0; padding-top: 16px; border-top: 1px solid #41505a }
+  button { background: #86e7cd; color: #0c2825; font: bold 15px system-ui, sans-serif; padding: 10px 24px; border: 0; cursor: pointer }
+</style>
+<header><strong>TermGlide</strong><a href="https://github.com/DAWNCR0W/TermGlide">View source ↗</a></header>
+<main>
+  <h1>Explore the web from your terminal</h1>
+  <p lang="ko">터미널에서 그림과 한글을 함께 읽어 보세요.</p>
+  <svg viewBox="0 0 1000 200" preserveAspectRatio="none" role="img" aria-label="A sunrise over three mountain ranges">
+    <defs><linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#687bcd"/><stop offset="1" stop-color="#ffb585"/>
+    </linearGradient></defs>
+    <rect width="1000" height="200" fill="url(#sky)"/>
+    <circle id="sun" cx="705" cy="112" r="78" fill="#ffe4a5"/>
+    <path fill="#4c537e" d="M0 80 55 115 208 36 314 105 403 72 561 138 631 109 709 125 868 61 1000 125V200H0Z"/>
+    <path fill="#243f59" d="M0 120 129 63 221 121 282 97 390 159 530 96 670 167 754 137 850 160 946 81 1000 88V200H0Z"/>
+    <path fill="#126068" d="M0 105Q128 159 409 171T800 153L1000 97V200H0Z"/>
+    <path fill="#073843" d="M0 145Q90 100 318 165T742 173L1000 154V200H0Z"/>
+  </svg>
+  <div class="horizon">
+    <strong id="label">Morning light</strong>
+    <button onclick="toggle()" type="button">Change sky</button>
+  </div>
+  <p>Click the button to repaint the landscape. Press <code>r</code> to read the text.</p>
+  <footer><a href="https://github.com/DAWNCR0W/TermGlide#readme">Getting started</a><span>Ctrl-K &nbsp; Commands</span></footer>
+</main>
+<script>
+  let night = false;
+  function toggle() {
+    night = !night;
+    document.querySelector('#sun').setAttribute('fill', night ? '#bfdcff' : '#ffe4a5');
+    document.querySelector('#sky stop').setAttribute('stop-color', night ? '#0c1740' : '#687bcd');
+    document.querySelector('#sky stop + stop').setAttribute('stop-color', night ? '#39659e' : '#ffb585');
+    document.querySelector('#label').textContent = night ? 'Moonlight' : 'Morning light';
+  }
+</script>
+</html>

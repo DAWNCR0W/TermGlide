@@ -57,3 +57,22 @@ the field. Use `F2` to search the reader with `/`, resize the terminal and check
 match stays visible. Press `Esc`, open the link picker with `F3`, filter and follow a link.
 On a page with no focused editor, verify `[` and `]` restore the expected documents.
 Check `Ctrl-C` and terminal restoration from each panel.
+
+## Graphics and tab checks
+
+```console
+cargo test --locked -p termglide --test multi_tab_chrome --test live_terminal_chrome
+cargo test --locked -p tg-terminal --lib
+./target/release/termglide --renderer hybrid "file://$PWD/docs/demo.html"
+```
+
+Click **Change sky**, then try the reader, command palette and link picker. Repeat with
+`--renderer kitty` or `--renderer sixel` in a compatible terminal. Resize the terminal,
+switch to a second tab, then switch back and check that the new sky is still visible.
+No graphics should remain after quitting. To test lazy loading, start with a second
+`--tab` URL on a local HTTP server and observe that its request arrives only after
+selecting that tab.
+
+The live terminal test is Unix-only. It uses an actual PTY and local Chrome, checks
+protocol framing, image cleanup, Korean text, keyboard and mouse updates, and terminal
+restoration. It does not require a graphical desktop or a separate emulator installation.

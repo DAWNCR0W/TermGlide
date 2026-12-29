@@ -4,6 +4,9 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ## Unreleased
 
+- Add hybrid text over graphics, Kitty PNG and Sixel rendering with updates to changed bands.
+- Browse multiple tabs, open a command palette with Ctrl-K and restore recently closed URLs.
+- Start the address prompt without Chrome, load extra tabs on demand and stream changes from the foreground page.
 - Read and search wrapped page text with `r`, filter web links with `f`, and use `[` or `]` for history.
 - Start with `--reader` or use `dump --format text` for bounded plain-text output.
 - Keep printable shortcuts in focused editors and support Unicode editing and paste in the address bar.
