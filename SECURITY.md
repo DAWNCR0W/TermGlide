@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Use the latest `1.1.x` release for the current dependency fixes. Pre-1.0 development
+Use the latest `1.2.x` release for the current dependency fixes. Pre-1.0 development
 snapshots are not security-supported.
 
 ## Reporting a vulnerability

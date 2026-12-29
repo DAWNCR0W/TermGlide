@@ -16,9 +16,10 @@ and open one in another tab. All tabs in a session share an isolated temporary p
 _The [local demo](docs/demo.html) rendered from TermGlide’s hybrid ANSI output at 128 × 38.
 The text uses terminal glyphs. The mountains use colored block characters._
 
-## Try TermGlide 1.1
+## Try TermGlide 1.2
 
-Download the archive and matching checksum from the [1.1.0 release](https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.1.0).
+Download the archive and matching checksum from the [1.2.0 release](https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.2.0).
+The macOS archive is for Apple Silicon and is not notarized by Apple.
 Extract the executable, add it to your PATH and open two pages.
 
 ```console
@@ -51,13 +52,13 @@ An interactive 256-color or truecolor terminal with JavaScript enabled normally 
 hybrid mode when no graphics protocol is advertised. Auto selection avoids image protocols
 in multiplexers, pipes and snapshots. Explicitly choose `--renderer sixel` or `--renderer kitty`
 only on a compatible terminal. When a terminal omits pixel dimensions, TermGlide uses
-8 × 16 pixels per cell for the missing axes. With a source build, you can override
+8 × 16 pixels per cell for the missing axes. You can override
 both dimensions if the Sixel image and mouse do not line up. For example, run
 `TERMGLIDE_CELL_SIZE=9x18 termglide --renderer sixel https://example.com` for 9 × 18
 pixel cells. The accepted width is 2–128 pixels and height is 4–256 pixels. Invalid
 values fall back to terminal measurements.
 
-Hybrid mode measures visible text in the main document. The source build can render
+Hybrid mode measures visible text in the main document. It can render
 translated and scaled labels as well as visible segments of clipped lines. Rotated,
 masked, ellipsized or densely overlapping text can remain graphical. Use `--reader` for continuous reading
 or `--renderer quadrant` for a purely graphical cell view. For snapshots and pipes,
@@ -98,7 +99,7 @@ hold up to 16 tabs, including pages opened by websites. Changing tabs keeps live
 state, the address draft, zoom and reading position. Closing a tab discards its page
 state. Reopening its URL starts a fresh navigation. Closing the last tab exits.
 
-### Managing background tabs in the source build
+### Managing background tabs
 
 By default Chrome keeps loaded tabs live. For long sessions, run
 `termglide --freeze-background https://example.com --tab https://example.org`.
@@ -137,7 +138,7 @@ CLI use the same search provider. Use arrows, Home, End, Delete and Backspace to
 When an editable field has focus, printable shortcuts go to the page. Use the function keys
 or `Ctrl-L` in a form. The last terminal row is reserved for local controls.
 
-In the source build, JavaScript alert, confirmation and prompt dialogs are dismissed
+TermGlide dismisses JavaScript alerts, confirmations and prompts
 so that a hidden dialog cannot block keyboard input. TermGlide never answers yes to
 a confirmation or submits prompt text. Sites that require those dialogs may need a
 desktop browser.
