@@ -30,16 +30,19 @@ impl GraphicsProtocol {
         let program = environment
             .get("TERM_PROGRAM")
             .map(|s| s.to_ascii_lowercase());
-        if term == "xterm-kitty"
-            || term == "xterm-ghostty"
-            || environment.contains_key("KITTY_WINDOW_ID")
-            || matches!(program.as_deref(), Some("kitty" | "ghostty"))
-        {
+        // TERM describes the current terminal. Program hints may be inherited
+        // from a parent terminal, so only consult them for generic xterm names.
+        if matches!(term.as_str(), "xterm-kitty" | "xterm-ghostty") {
             Some(Self::Kitty)
-        } else if term.contains("sixel")
+        } else if term.split('-').any(|part| part == "sixel")
             || matches!(term.as_str(), "mlterm" | "foot" | "foot-direct")
         {
             Some(Self::Sixel)
+        } else if matches!(term.as_str(), "xterm" | "xterm-256color" | "xterm-direct")
+            && (matches!(program.as_deref(), Some("kitty" | "ghostty"))
+                || (program.is_none() && environment.contains_key("KITTY_WINDOW_ID")))
+        {
+            Some(Self::Kitty)
         } else {
             None
         }
@@ -54,24 +57,53 @@ pub struct PixelSize {
 
 impl PixelSize {
     pub fn terminal(columns: u16, rows: u16) -> Self {
-        Self::from_window(columns, rows, crossterm::terminal::window_size().ok())
+        let override_size = std::env::var("TERMGLIDE_CELL_SIZE").ok();
+        Self::from_window(
+            columns,
+            rows,
+            crossterm::terminal::window_size().ok(),
+            override_size.as_deref(),
+        )
     }
 
     fn from_window(
         columns: u16,
         rows: u16,
         window: Option<crossterm::terminal::WindowSize>,
+        override_size: Option<&str>,
     ) -> Self {
-        let (cw, ch) = window
-            .filter(|w| w.columns > 0 && w.rows > 0)
-            .map(|w| (w.width / w.columns, w.height / w.rows))
-            .filter(|(w, h)| (2..=128).contains(w) && (4..=256).contains(h))
-            .unwrap_or((8, 16));
+        let (cw, ch) = override_size.and_then(parse_cell_size).unwrap_or_else(|| {
+            // Some PTYs only report one pixel dimension. Keep that measurement.
+            let Some(w) = window else { return (8, 16) };
+            let width = w
+                .width
+                .checked_div(w.columns)
+                .filter(|v| (2..=128).contains(v));
+            let height = w
+                .height
+                .checked_div(w.rows)
+                .filter(|v| (4..=256).contains(v));
+            (width.unwrap_or(8), height.unwrap_or(16))
+        });
         Self {
             width: (u32::from(columns) * u32::from(cw)).clamp(1, 4096),
             height: (u32::from(rows) * u32::from(ch)).clamp(1, 4096),
         }
     }
+}
+
+fn parse_cell_size(value: &str) -> Option<(u16, u16)> {
+    let (width, height) = value.split_once('x')?;
+    if !width
+        .bytes()
+        .chain(height.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let width = width.parse().ok()?;
+    let height = height.parse().ok()?;
+    ((2..=128).contains(&width) && (4..=256).contains(&height)).then_some((width, height))
 }
 
 /// Sixel carries pixel dimensions and cannot ask the terminal to scale to a cell grid.
@@ -158,18 +190,94 @@ mod tests {
             height: 600,
         });
         assert_eq!(
-            PixelSize::from_window(100, 28, size),
+            PixelSize::from_window(100, 28, size, None),
             PixelSize {
                 width: 1000,
                 height: 560
             }
         );
         assert_eq!(
-            PixelSize::from_window(80, 23, None),
+            PixelSize::from_window(80, 23, None, None),
             PixelSize {
                 width: 640,
                 height: 368
             }
         );
+    }
+
+    #[test]
+    fn pixel_override_has_priority_and_invalid_values_fall_back_atomically() {
+        let window = || {
+            Some(crossterm::terminal::WindowSize {
+                columns: 100,
+                rows: 30,
+                width: 1000,
+                height: 600,
+            })
+        };
+        for source in [window(), None] {
+            assert_eq!(
+                PixelSize::from_window(80, 23, source, Some("9x18")),
+                PixelSize {
+                    width: 720,
+                    height: 414
+                }
+            );
+        }
+        for value in [
+            "", "9", "9x", "9x18x1", "+9x18", "9x 18", "1x18", "9x3", "129x18", "9x257", "65536x18",
+        ] {
+            assert_eq!(
+                PixelSize::from_window(80, 23, window(), Some(value)),
+                PixelSize::from_window(80, 23, window(), None)
+            );
+        }
+        assert_eq!(
+            PixelSize::from_window(u16::MAX, u16::MAX, None, Some("128x256")),
+            PixelSize {
+                width: 4096,
+                height: 4096
+            }
+        );
+    }
+
+    #[test]
+    fn incomplete_window_keeps_the_measured_axis() {
+        let size = Some(crossterm::terminal::WindowSize {
+            columns: 80,
+            rows: 0,
+            width: 720,
+            height: 0,
+        });
+        assert_eq!(
+            PixelSize::from_window(80, 23, size, None),
+            PixelSize {
+                width: 720,
+                height: 368
+            }
+        );
+    }
+
+    #[test]
+    fn inherited_program_hints_cannot_override_the_current_terminal() {
+        let mut env = HashMap::from([
+            ("TERM".into(), "foot".into()),
+            ("TERM_PROGRAM".into(), "kitty".into()),
+            ("KITTY_WINDOW_ID".into(), "1".into()),
+        ]);
+        assert_eq!(
+            GraphicsProtocol::detect(&env),
+            Some(GraphicsProtocol::Sixel)
+        );
+        for term in ["tmux-256color", "screen", "dumb", "linux", "xterm-nosixel"] {
+            env.insert("TERM".into(), term.into());
+            assert_eq!(GraphicsProtocol::detect(&env), None);
+        }
+        env.insert("TERM".into(), "xterm-kitty".into());
+        for key in ["STY", "TMUX", "NO_COLOR"] {
+            env.insert(key.into(), String::new());
+            assert_eq!(GraphicsProtocol::detect(&env), None);
+            env.remove(key);
+        }
     }
 }

@@ -25,14 +25,49 @@ const MEASURE: &str = r#"(() => {
         return styles.get(el);
     };
     let remaining = 16384, measurements = 0;
-    function colors(el) {
+    const geometry = new WeakMap();
+    let metrics;
+    // Text ranges already include CSS transforms. A translated or positively
+    // scaled rectangle still maps to a terminal row, unlike rotated text.
+    function axisAligned(s) {
+        if (s.perspective !== 'none' || s.rotate !== 'none') return false;
+        if (s.scale !== 'none' && !s.scale.split(' ').every(n => parseFloat(n) > 0)) return false;
+        if (s.transform === 'none') return true;
+        const matrix = new DOMMatrixReadOnly(s.transform);
+        return matrix.is2D && matrix.b === 0 && matrix.c === 0 && matrix.a > 0 && matrix.d > 0;
+    }
+    function geometryFor(el) {
+        if (!geometry.has(el)) geometry.set(el, measureElement(el));
+        return geometry.get(el);
+    }
+    function measureElement(el) {
         const fg = style(el).webkitTextFillColor;
+        const clip = {left: 0, top: 0, right: width, bottom: height};
         let bg = null;
         let opacity = 0;
         for (let p = el, depth = 0; p && depth < 64; p = p.parentElement, depth++) {
             const s = style(p);
             if (s.backgroundImage !== 'none' || s.opacity !== '1' || s.filter !== 'none' ||
-                s.mixBlendMode !== 'normal' || s.transform !== 'none') return null;
+                s.mixBlendMode !== 'normal' || s.clipPath !== 'none' ||
+                s.maskImage !== 'none' || s.webkitTextSecurity !== 'none' ||
+                s.clip !== 'auto' || s.webkitLineClamp !== 'none' || !axisAligned(s)) return null;
+            if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
+                // Preserve the browser's own truncation indicators.
+                if (s.textOverflow !== 'clip') return null;
+                const box = p.getBoundingClientRect();
+                const sx = box.width / p.offsetWidth, sy = box.height / p.offsetHeight;
+                if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx <= 0 || sy <= 0) return null;
+                if (s.overflowX !== 'visible') {
+                    const x = box.left + p.clientLeft * sx;
+                    clip.left = Math.max(clip.left, x);
+                    clip.right = Math.min(clip.right, x + p.clientWidth * sx);
+                }
+                if (s.overflowY !== 'visible') {
+                    const y = box.top + p.clientTop * sy;
+                    clip.top = Math.max(clip.top, y);
+                    clip.bottom = Math.min(clip.bottom, y + p.clientHeight * sy);
+                }
+            }
             if (opacity < 1 && s.backgroundColor !== 'rgba(0, 0, 0, 0)') {
                 // A badge often uses a translucent tint over a solid page. Composite
                 // in front-to-back order, retaining the page's actual theme.
@@ -45,32 +80,39 @@ const MEASURE: &str = r#"(() => {
             }
             if (!p.parentElement) {
                 const channels = (bg || [0,0,0]).map(c => Math.round(c + 255 * (1 - opacity)));
-                return [fg, 'rgb(' + channels.join(', ') + ')'];
+                return {fg, bg: 'rgb(' + channels.join(', ') + ')', clip};
             }
         }
         return null;
     }
-    function visible(el, r) {
-        if (r.width < 1 || r.height < 1 || r.x < 0 || r.y < 0 ||
-            r.right > width || r.bottom > height) return false;
+    function inside(r, clip) {
+        return r.left >= clip.left && r.top >= clip.top &&
+            r.right <= clip.right && r.bottom <= clip.bottom;
+    }
+    function visible(el, r, clip) {
+        if (r.width < 1 || r.height < 1 || !inside(r, clip)) return false;
         // A one-character inline element can start at a fractional pixel. Probe
         // inside the glyph rather than rounding out to the neighboring element.
         const inset = Math.min(r.width / 2, Math.max(1.5, r.width * 0.05));
+        const mid = r.y + r.height / 2;
         for (const dx of [inset, r.width / 2, r.width - inset]) {
-            const hit = document.elementFromPoint(r.x + dx, r.y + r.height / 2);
-            if (hit !== el) return false;
+            if (document.elementFromPoint(r.x + dx, mid) !== el) return false;
         }
+        // A sticky header can cover just the top or bottom of a line.
+        const x = r.x + r.width / 2;
+        if (document.elementFromPoint(x, r.y + 1) !== el ||
+            document.elementFromPoint(x, r.bottom - 1) !== el) return false;
         return true;
     }
     function emit(el, r, text, palette, priority) {
-        if (!text || runs.length >= 2048 || !visible(el, r)) return;
+        if (!text || runs.length >= 2048 || !visible(el, r, palette.clip)) return;
         const s = style(el);
         if (s.textTransform === 'uppercase') text = text.toUpperCase();
         if (s.textTransform === 'lowercase') text = text.toLowerCase();
         if (text.length > remaining) return;
         remaining -= text.length;
         runs.push({x:r.x, y:r.y, w:r.width, h:r.height, text:text.toWellFormed(),
-            fg:palette[0], bg:palette[1], priority, bold:parseInt(s.fontWeight,10) >= 600});
+            fg:palette.fg, bg:palette.bg, priority, bold:parseInt(s.fontWeight,10) >= 600});
     }
     for (let count = 0; count < 6000 && remaining > 0 && measurements < 4096; count++) {
         const node = walker.nextNode();
@@ -79,12 +121,21 @@ const MEASURE: &str = r#"(() => {
         if (field && !node.matches('input,textarea')) continue;
         const el = field ? node : node.parentElement;
         if (!el || el.isContentEditable || el.closest('script,style,svg,canvas,select,option,template,[hidden],[inert]')) continue;
+        // Reject off-screen text before walking the element's style ancestry.
+        const value = field ? '' : node.data.slice(0,8192);
+        if (!field) {
+            if (!value.trim()) continue;
+            range.selectNodeContents(node);
+            const bounds = range.getBoundingClientRect();
+            if (bounds.bottom <= 0 || bounds.y >= height || bounds.right <= 0 || bounds.x >= width) continue;
+        }
         if (!el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true, contentVisibilityAuto:true})) continue;
         const s = style(el);
         if (s.direction !== 'ltr' || s.writingMode !== 'horizontal-tb' || s.fontSize === '0px') continue;
-        const palette = colors(el);
+        const palette = geometryFor(el);
         if (!palette) continue;
         if (field) {
+            if (s.transform !== 'none' || s.scale !== 'none') continue;
             if (!el.matches(':placeholder-shown') || !el.placeholder || el.type === 'password') continue;
             const bounds = el.getBoundingClientRect();
             const x = bounds.x + el.clientLeft + parseFloat(s.paddingLeft);
@@ -95,23 +146,24 @@ const MEASURE: &str = r#"(() => {
             if (placeholder.opacity !== '1' || placeholder.visibility !== 'visible') continue;
             const label = el.placeholder.slice(0,256).trim().replace(/\s+/gu,' ');
             // Keep the label by the field's writing edge and preserve its borders.
-            const labelW = Math.min(w, label.length * parseFloat(s.fontSize) * 0.65);
+            if (el.placeholder.length > 256 || !placeholder.font) continue;
+            metrics ??= document.createElement('canvas').getContext('2d');
+            if (!metrics) continue;
+            metrics.font = placeholder.font;
+            metrics.letterSpacing = placeholder.letterSpacing === 'normal' ? '0px' : placeholder.letterSpacing;
+            const labelW = metrics.measureText(label).width;
+            if (labelW > w) continue;
             const offset = s.textAlign === 'center' ? (w - labelW) / 2 :
                 s.textAlign === 'right' || s.textAlign === 'end' ? w - labelW : 0;
-            emit(el, new DOMRect(x + offset,y,labelW,h), label, [placeholder.color, palette[1]], 3);
+            emit(el, new DOMRect(x + offset,y,labelW,h), label, {...palette, fg:placeholder.color}, 3);
             continue;
         }
         const priority = el.closest('a,button,label,[role=button]') ? 3 : el.closest('h1,h2,h3,h4,h5,h6') ? 2 : 1;
-        const value = node.data.slice(0,8192);
-        if (!value.trim()) continue;
-        range.selectNodeContents(node);
-        const bounds = range.getBoundingClientRect();
-        if (bounds.bottom <= 0 || bounds.y >= height || bounds.right <= 0 || bounds.x >= width) continue;
         // A single range handles the common case. Split wrapped nodes into words
         // and join adjacent words on the same line to preserve normal spacing.
         const rects = range.getClientRects();
         if (rects.length === 1 && node.length === value.length &&
-            rects[0].x >= 0 && rects[0].right <= width) {
+            inside(rects[0], palette.clip)) {
             let box = rects[0];
             if (value.trim().length !== value.length) {
                 range.setStart(node, value.length - value.trimStart().length);
@@ -134,10 +186,12 @@ const MEASURE: &str = r#"(() => {
             const parts = range.getClientRects();
             if (parts.length !== 1) return false;
             const r = parts[0];
-            if (r.bottom <= 0 || r.y >= height || r.x < 0 || r.right > width) {
+            if (r.top < palette.clip.top || r.bottom > palette.clip.bottom ||
+                r.right <= palette.clip.left || r.left >= palette.clip.right) {
                 flush();
                 return true;
             }
+            if (!inside(r, palette.clip)) return false;
             if (line && Math.abs(line.rect.y - r.y) < 1 && r.x >= line.rect.right - 1) {
                 line.text += (start === line.end ? '' : ' ') + text;
                 line.rect.width = r.right - line.rect.x;
@@ -148,16 +202,18 @@ const MEASURE: &str = r#"(() => {
             }
             return true;
         }
+        let segmenter;
         for (const word of value.matchAll(/\S+/gu)) {
             if (measurements >= 4096 || remaining <= 0) break;
             const start = word.index;
             if (add(start,start + word[0].length,word[0])) continue;
-            // CJK and URLs can wrap inside a word.
-            let cursor = start;
-            for (const ch of word[0]) {
+            // A wrapped URL or clipped CJK word can break inside a word.
+            // Only expose complete graphemes whose boxes fit inside the clip.
+            segmenter ??= new Intl.Segmenter(undefined, {granularity:'grapheme'});
+            for (const {segment, index} of segmenter.segment(word[0])) {
                 if (measurements >= 4096) break;
-                add(cursor,cursor + ch.length,ch);
-                cursor += ch.length;
+                const cursor = start + index;
+                if (!add(cursor, cursor + segment.length, segment)) flush();
             }
         }
         flush();
@@ -258,6 +314,21 @@ impl TextLayer {
                 .iter()
                 .any(|v| *v)
             {
+                continue;
+            }
+            // Hit testing skips overlays with pointer-events:none. Require some
+            // evidence of ink on the raster before restoring a run over a flat
+            // background. Synthetic surfaces can have unset colors.
+            let painted = (top..end).any(|r| {
+                surface.cells()[r * columns + first..r * columns + last]
+                    .iter()
+                    .any(|cell| {
+                        (cell.foreground == Color::Default && cell.background == Color::Default)
+                            || ((cell.foreground != bg || cell.background != bg)
+                                && is_text_raster(cell, fg, bg))
+                    })
+            });
+            if !painted {
                 continue;
             }
             let mut cells = Vec::new();
@@ -387,6 +458,88 @@ mod tests {
             priority: 1,
             bold: true,
         }
+    }
+
+    #[tokio::test]
+    async fn chrome_measures_visible_text_inside_transformed_and_clipped_elements()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tg_browser::{
+            ExternalEngineError, ExternalEngineLaunchOptions, launch_external_engine,
+        };
+        use tg_core::Cancellation;
+        use tg_network::{CdpLimits, CdpSession};
+
+        let document = r#"<!doctype html><meta charset=utf-8>
+            <style>
+                body { margin: 0; font: 16px/24px monospace }
+                div { position: absolute; left: 20px }
+                .clip { width: 10ch; white-space: nowrap; overflow: hidden; top: 80px }
+                .cover { background: white; width: 180px; height: 24px; top: 160px }
+            </style>
+            <div style="top:10px; transform:translateX(30px) scale(1.2)">이동</div>
+            <div class=clip>VisibleXXhidden</div>
+            <div style="top:120px; transform:rotate(15deg)">Tilted</div>
+            <div style="top:160px">Obscured</div><div class=cover></div>
+            <div style="top:200px; -webkit-text-security:disc">Masked</div>
+            <div style="top:240px"><input type=password value=Private placeholder=Secret></div>
+            <div style="top:280px" contenteditable>Draft</div>
+            <div style="top:320px">Behind</div>
+            <div class=cover style="top:320px; pointer-events:none"></div>
+            <div style="top:350px; width:6ch; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:1">Short Clamped</div>
+            <div style="top:400px"><input style="width:32px" placeholder="TooWide"></div>"#;
+        let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        let options = ExternalEngineLaunchOptions::new(url::Url::parse("about:blank")?);
+        let mut engine = match launch_external_engine(&options, &Cancellation::new()) {
+            Ok(engine) => engine,
+            Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut cdp =
+            CdpSession::connect(engine.endpoint().websocket_url(), CdpLimits::default()).await?;
+        let mut page = cdp.attach_first_page().await?;
+        page.page_enable().await?;
+        page.set_device_metrics(700, 450, 1.0).await?;
+        page.navigate(&format!("data:text/html;charset=utf-8,{encoded}"))
+            .await?;
+        page.wait_for_load().await?;
+        let layer = TextLayer::capture(&mut page).await?;
+        assert!(
+            !layer
+                .runs
+                .iter()
+                .any(|r| r.text.contains("Clamped") || r.text.contains("TooWide"))
+        );
+        let png = page.capture_screenshot().await?;
+        cdp.close().await?;
+        engine.shutdown()?;
+
+        let cancellation = Cancellation::new();
+        let clock = tg_core::SystemClock::default();
+        let control = tg_terminal::TerminalTransactionControl::new(&cancellation, &clock, None);
+        let pixels = tg_terminal::decode_external_frame_png_base64_controlled(
+            &png.data,
+            Default::default(),
+            &control,
+        )?;
+        let tg_terminal::Projection::Cells(mut grid) =
+            tg_terminal::project_rgba(&pixels, tg_terminal::Backend::Quadrant, 100, 30)?;
+        layer.overlay(&mut grid)?;
+        grid.validate()?;
+        let text: String = grid
+            .cells()
+            .iter()
+            .map(|cell| cell.grapheme.as_str())
+            .collect();
+        assert!(text.contains("이동"), "{text}");
+        assert!(text.contains("VisibleXX"), "{text}");
+        for forbidden in [
+            "hidden", "Tilted", "Obscured", "Masked", "Private", "Secret", "Draft", "Behind",
+        ] {
+            assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        Ok(())
     }
 
     #[test]
