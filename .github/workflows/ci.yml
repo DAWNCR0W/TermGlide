@@ -33,7 +33,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.92.0
           components: rustfmt, clippy
@@ -41,6 +41,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check all targets
         run: cargo check --locked --workspace --all-targets
+      - name: Check the Linux Chrome installation
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/check-chrome.sh
+      - name: Test signing and notarization with mock Apple tools
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/test-sign-macos.sh
       - name: Run tests
         run: cargo test --locked --workspace --all-targets
       - name: Run Clippy
@@ -58,14 +64,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.92.0
       # Browser integration tests can skip when Chrome is unavailable.
       - name: Require a working local Chrome
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo run --locked -p termglide -- doctor | jq -e '.external_chrome.status == "ready"'
+        run: bash .github/scripts/check-chrome.sh
       - name: Test live terminal graphics and multi-tab browsing
         run: cargo test --locked -p termglide --test live_terminal_chrome --test multi_tab_chrome
