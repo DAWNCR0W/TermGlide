@@ -9,7 +9,10 @@ use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+pub mod bands;
 mod external_frame;
+pub mod kitty;
+pub mod sixel;
 mod transaction;
 
 pub use external_frame::{
@@ -79,6 +82,8 @@ impl Default for Cell {
 
 #[derive(Debug, Error)]
 pub enum SurfaceError {
+    #[error("invalid terminal image payload or identifier")]
+    InvalidImage,
     #[error("surface dimensions overflow addressable memory")]
     DimensionOverflow,
     #[error("surface exceeds the configured cell limit")]
@@ -305,6 +310,9 @@ impl Rgba {
     };
 
     fn flatten(self) -> (u8, u8, u8) {
+        if self.alpha == u8::MAX {
+            return (self.red, self.green, self.blue);
+        }
         let alpha = u16::from(self.alpha);
         let inverse = 255 - alpha;
         let channel = |value: u8| ((u16::from(value) * alpha + 255 * inverse) / 255) as u8;
@@ -345,21 +353,6 @@ impl RgbaSurface {
 
     pub fn pixels(&self) -> &[Rgba] {
         &self.pixels
-    }
-
-    fn sample(&self, x: u32, y: u32) -> Rgba {
-        if self.width == 0 || self.height == 0 {
-            return Rgba::TRANSPARENT;
-        }
-        let clamped_x = x.min(self.width - 1);
-        let clamped_y = y.min(self.height - 1);
-        let index = usize::try_from(clamped_y)
-            .ok()
-            .and_then(|row| row.checked_mul(usize::try_from(self.width).ok()?))
-            .and_then(|base| base.checked_add(usize::try_from(clamped_x).ok()?));
-        index
-            .and_then(|value| self.pixels.get(value).copied())
-            .unwrap_or(Rgba::TRANSPARENT)
     }
 }
 
@@ -620,6 +613,7 @@ fn project_cells(
     max_cells: usize,
 ) -> Result<Surface, SurfaceError> {
     let mut surface = Surface::new(columns, rows, max_cells)?;
+    let mut cells = surface.cells.iter_mut();
     let sample_rows = u32::from(rows).saturating_mul(if halfblock { 2 } else { 1 });
     for row in 0..rows {
         for column in 0..columns {
@@ -630,12 +624,10 @@ fn project_cells(
                 u32::from(columns),
                 sample_rows,
             );
-            let mut cell = if halfblock {
-                Cell::new("▀")?
-            } else {
-                Cell::new(" ")?
-            };
+            let cell = cells.next().ok_or(SurfaceError::OutOfBounds)?;
             if halfblock {
+                cell.grapheme.clear();
+                cell.grapheme.push('▀');
                 let bottom = sample_rgb_region(
                     source,
                     u32::from(column),
@@ -648,7 +640,6 @@ fn project_cells(
             } else {
                 cell.background = Color::Rgb(top.0, top.1, top.2);
             }
-            surface.set(column, row, cell)?;
         }
     }
     Ok(surface)
@@ -661,6 +652,7 @@ fn project_quadrant(
     max_cells: usize,
 ) -> Result<Surface, SurfaceError> {
     let mut surface = Surface::new(columns, rows, max_cells)?;
+    let mut cells = surface.cells.iter_mut();
     let sample_columns = u32::from(columns).saturating_mul(2);
     let sample_rows = u32::from(rows).saturating_mul(2);
     for row in 0..rows {
@@ -678,10 +670,15 @@ fn project_quadrant(
                 }
             }
             let (pattern, foreground, background) = quantize_quadrant_cell(&samples);
-            let mut cell = Cell::new(QUADRANT_GLYPHS[usize::from(pattern)].to_owned())?;
+            // All renderer glyphs are known printable, single-width characters.
+            let cell = cells.next().ok_or(SurfaceError::OutOfBounds)?;
+            if pattern != 0 {
+                cell.grapheme.clear();
+                cell.grapheme
+                    .push_str(QUADRANT_GLYPHS[usize::from(pattern)]);
+            }
             cell.foreground = Color::Rgb(foreground.0, foreground.1, foreground.2);
             cell.background = Color::Rgb(background.0, background.1, background.2);
-            surface.set(column, row, cell)?;
         }
     }
     Ok(surface)
@@ -694,6 +691,7 @@ fn project_braille(
     max_cells: usize,
 ) -> Result<Surface, SurfaceError> {
     let mut surface = Surface::new(columns, rows, max_cells)?;
+    let mut cells = surface.cells.iter_mut();
     for row in 0..rows {
         for column in 0..columns {
             let mut samples = [(0, 0, 0); 8];
@@ -710,10 +708,11 @@ fn project_braille(
             }
             let (pattern, foreground, background) = quantize_braille_cell(&samples);
             let character = char::from_u32(0x2800 + u32::from(pattern)).unwrap_or('\u{2800}');
-            let mut cell = Cell::new(character.to_string())?;
+            let cell = cells.next().ok_or(SurfaceError::OutOfBounds)?;
+            cell.grapheme.clear();
+            cell.grapheme.push(character);
             cell.foreground = Color::Rgb(foreground.0, foreground.1, foreground.2);
             cell.background = Color::Rgb(background.0, background.1, background.2);
-            surface.set(column, row, cell)?;
         }
     }
     Ok(surface)
@@ -746,6 +745,9 @@ fn quantize_binary_cell<const N: usize>(
     masks: &[u8; N],
     minimum_split_distance_squared: u32,
 ) -> (u8, Rgb, Rgb) {
+    if samples.iter().all(|sample| *sample == samples[0]) {
+        return (0, samples[0], samples[0]);
+    }
     let mut seeds = (0usize, 0usize);
     let mut widest_distance = 0u32;
     for left in 0..samples.len() {
@@ -876,27 +878,34 @@ fn sample_rgb_region(
     sample_columns: u32,
     sample_rows: u32,
 ) -> Rgb {
-    let start_x = scale_coordinate(sample_x, sample_columns, source.width);
-    let start_y = scale_coordinate(sample_y, sample_rows, source.height);
+    let start_x = scale_coordinate(sample_x, sample_columns, source.width).min(source.width - 1);
+    let start_y = scale_coordinate(sample_y, sample_rows, source.height).min(source.height - 1);
     let end_x = scale_coordinate(sample_x.saturating_add(1), sample_columns, source.width)
         .max(start_x.saturating_add(1))
         .min(source.width);
     let end_y = scale_coordinate(sample_y.saturating_add(1), sample_rows, source.height)
         .max(start_y.saturating_add(1))
         .min(source.height);
+    // The surface constructor checks width * height. Clamp once per region
+    // and walk contiguous row slices instead of checking each pixel.
+    let stride = source.width as usize;
+    let left = start_x as usize;
+    let right = end_x as usize;
+    let top = start_y as usize;
+    let bottom = end_y as usize;
+    let count = (right - left) as u64 * (bottom - top) as u64;
+    if count == 1 {
+        return source.pixels[top * stride + left].flatten();
+    }
     let mut sums = (0u64, 0u64, 0u64);
-    let mut count = 0u64;
-    for y in start_y..end_y {
-        for x in start_x..end_x {
-            let color = source.sample(x, y).flatten();
+    for y in top..bottom {
+        let start = y * stride;
+        for pixel in &source.pixels[start + left..start + right] {
+            let color = pixel.flatten();
             sums.0 += u64::from(color.0);
             sums.1 += u64::from(color.1);
             sums.2 += u64::from(color.2);
-            count += 1;
         }
-    }
-    if count == 0 {
-        return source.sample(start_x, start_y).flatten();
     }
     (
         (sums.0 / count) as u8,
@@ -943,15 +952,32 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
     if previous.columns != next.columns || previous.rows != next.rows {
         return full_redraw(next);
     }
+    diff_rows(Some(previous), next)
+}
+
+fn diff_rows(previous: Option<&Surface>, next: &Surface) -> Result<Vec<TerminalOp>, SurfaceError> {
+    // After a clear, compare against a single blank cell instead of allocating
+    // another full surface with one owned string per cell.
+    let blank = Cell::default();
     let mut operations = Vec::new();
+    if previous.is_none() {
+        operations.push(TerminalOp::ClearScreen);
+    }
     let mut last_style = None;
     for row in 0..next.rows {
+        let start = usize::from(row) * usize::from(next.columns);
+        let end = start + usize::from(next.columns);
+        let current = &next.cells[start..end];
+        let prior = previous.map(|surface| &surface.cells[start..end]);
+        let unchanged = |column: u16| {
+            let index = usize::from(column);
+            prior.map_or(&blank, |cells| &cells[index]) == &current[index]
+        };
         let mut column = 0u16;
         let mut written_until = None;
         while column < next.columns {
-            let before = previous.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
-            let after = next.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
-            if before == after {
+            let after = &current[usize::from(column)];
+            if unchanged(column) {
                 column += 1;
                 continue;
             }
@@ -971,13 +997,13 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
                 last_style = Some(style);
             }
             while column < next.columns {
-                let old = previous.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
-                let cell = next.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
+                let cell = &current[usize::from(column)];
                 if matches!(cell.width, CellWidth::Zero) {
                     column += 1;
                     continue;
                 }
-                if old == cell || (cell.foreground, cell.background, cell.attributes) != style {
+                if unchanged(column) || (cell.foreground, cell.background, cell.attributes) != style
+                {
                     break;
                 }
                 text.push_str(&cell.grapheme);
@@ -990,17 +1016,14 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
             written_until = Some(column);
         }
     }
-    if !operations.is_empty() {
+    if last_style.is_some() {
         operations.push(TerminalOp::ResetStyle);
     }
     Ok(operations)
 }
 
 fn full_redraw(surface: &Surface) -> Result<Vec<TerminalOp>, SurfaceError> {
-    let blank = Surface::new(surface.columns, surface.rows, surface.cells.len())?;
-    let mut operations = vec![TerminalOp::ClearScreen];
-    operations.extend(diff(&blank, surface)?);
-    Ok(operations)
+    diff_rows(None, surface)
 }
 
 fn style_operation(cell: &Cell) -> TerminalOp {
@@ -1021,17 +1044,21 @@ pub fn encode_operations_bounded(
 ) -> Result<Vec<u8>, SurfaceError> {
     let mut output = Vec::new();
     let mut previous_style = None;
-    let mut style_bytes = Vec::new();
+    let mut sequence_bytes = Vec::new();
     for operation in operations {
         match operation {
             TerminalOp::ClearScreen => {
                 append_bounded(&mut output, b"\x1b[2J\x1b[H", max_output_bytes)?
             }
-            TerminalOp::MoveTo { column, row } => append_bounded(
-                &mut output,
-                format!("\u{1b}[{};{}H", u32::from(*row) + 1, u32::from(*column) + 1).as_bytes(),
-                max_output_bytes,
-            )?,
+            TerminalOp::MoveTo { column, row } => {
+                sequence_bytes.clear();
+                sequence_bytes.extend_from_slice(b"\x1b[");
+                push_decimal(&mut sequence_bytes, u32::from(*row) + 1);
+                sequence_bytes.push(b';');
+                push_decimal(&mut sequence_bytes, u32::from(*column) + 1);
+                sequence_bytes.push(b'H');
+                append_bounded(&mut output, &sequence_bytes, max_output_bytes)?;
+            }
             TerminalOp::SetStyle {
                 foreground,
                 background,
@@ -1039,9 +1066,9 @@ pub fn encode_operations_bounded(
             } => {
                 let style = (*foreground, *background, *attributes);
                 if previous_style != Some(style) {
-                    style_bytes.clear();
-                    encode_style(&mut style_bytes, previous_style, style);
-                    append_bounded(&mut output, &style_bytes, max_output_bytes)?;
+                    sequence_bytes.clear();
+                    encode_style(&mut sequence_bytes, previous_style, style);
+                    append_bounded(&mut output, &sequence_bytes, max_output_bytes)?;
                     previous_style = Some(style);
                 }
             }
@@ -1110,7 +1137,7 @@ fn encode_style(
         (Attributes::STRIKE, 9),
     ] {
         if attributes.contains(flag) {
-            output.extend_from_slice(format!(";{code}").as_bytes());
+            output.extend_from_slice(&[b';', b'0' + code]);
         }
     }
     encode_color(output, foreground, true);
@@ -1118,19 +1145,41 @@ fn encode_style(
     output.push(b'm');
 }
 
+// ANSI cursor coordinates are at most 65536. Format into a small stack
+// buffer to avoid allocating a temporary string for every color change.
+fn push_decimal(output: &mut Vec<u8>, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    output.extend_from_slice(&digits[index..]);
+}
+
 fn encode_color(output: &mut Vec<u8>, color: Color, foreground: bool) {
     if !output.ends_with(b"[") {
         output.push(b';');
     }
-    let default_code = if foreground { 39 } else { 49 };
-    let indexed_prefix = if foreground { 38 } else { 48 };
+    let prefix = if foreground { b"38" } else { b"48" };
     match color {
-        Color::Default => output.extend_from_slice(format!("{default_code}").as_bytes()),
+        Color::Default => output.extend_from_slice(if foreground { b"39" } else { b"49" }),
         Color::Indexed(index) => {
-            output.extend_from_slice(format!("{indexed_prefix};5;{index}").as_bytes());
+            output.extend_from_slice(prefix);
+            output.extend_from_slice(b";5;");
+            push_decimal(output, u32::from(index));
         }
         Color::Rgb(red, green, blue) => {
-            output.extend_from_slice(format!("{indexed_prefix};2;{red};{green};{blue}").as_bytes());
+            output.extend_from_slice(prefix);
+            output.extend_from_slice(b";2");
+            for channel in [red, green, blue] {
+                output.push(b';');
+                push_decimal(output, u32::from(channel));
+            }
         }
     }
 }
@@ -2109,6 +2158,39 @@ mod tests {
             }
         ));
         assert!(decode_input(b"\x1b[200~oversized\x1b[201~", 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn blank_redraw_only_clears_the_screen() -> Result<(), Box<dyn Error>> {
+        let previous = Surface::new(1, 1, 1)?;
+        let next = Surface::new(2, 2, 4)?;
+        assert_eq!(diff(&previous, &next)?, vec![TerminalOp::ClearScreen]);
+        Ok(())
+    }
+
+    #[test]
+    fn ansi_encoding_handles_maximum_cursor_and_color_components() -> Result<(), Box<dyn Error>> {
+        let operations = [
+            TerminalOp::MoveTo {
+                row: u16::MAX,
+                column: 0,
+            },
+            TerminalOp::SetStyle {
+                foreground: Color::Rgb(0, 9, 255),
+                background: Color::Indexed(100),
+                attributes: crate::Attributes::BOLD,
+            },
+        ];
+        let expected = b"\x1b[65536;1H\x1b[0;1;38;2;0;9;255;48;5;100m";
+        assert_eq!(
+            encode_operations_bounded(&operations, expected.len())?,
+            expected
+        );
+        assert!(matches!(
+            encode_operations_bounded(&operations, expected.len() - 1),
+            Err(SurfaceError::OutputLimit)
+        ));
         Ok(())
     }
 
