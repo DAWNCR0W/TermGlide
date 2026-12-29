@@ -33,7 +33,7 @@ Then run a real interactive PTY smoke against a local data URL:
 
 ```console
 ./target/release/termglide \
-  'data:text/html,<title>TermGlide 1.1</title><body>TermGlide 1.1</body>'
+  'data:text/html,<title>TermGlide 1.2</title><body>TermGlide 1.2</body>'
 ```
 
 Verify that a frame appears, input and resize work, `Ctrl-C` exits, the terminal is restored, the
