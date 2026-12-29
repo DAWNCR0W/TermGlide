@@ -144,19 +144,23 @@ async fn editable_fields_receive_typing_but_address_edits_stay_local() -> TestRe
 }
 
 #[tokio::test]
-async fn delayed_page_paint_is_visible_without_terminal_input() -> TestResult {
+async fn delayed_page_paint_is_visible_without_further_input() -> TestResult {
     let document = r#"<!doctype html>
         <body style="background:black">
         <script>
-        setTimeout(() => { document.body.style.background = 'white'; }, 1000);
+        document.addEventListener('keydown', () => {
+            setTimeout(() => { document.body.style.background = 'white'; }, 750);
+        }, { once: true });
         </script>"#;
-    // The stream is first polled after the initial frame. Bound the idle interval
-    // and exit via the normal cleanup path even if the page never repaints.
-    let events = stream::once(async {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        InteractiveEvent::Quit
-    })
-    .boxed();
+    // The event stream is first polled after the black frame is published.
+    // Arm the page timer then, so even a slow Chrome startup cannot race that
+    // first capture. No subsequent key or resize triggers the white frame.
+    let events = stream::iter(key(KeyCode::Character('x'), Modifiers::empty()))
+        .chain(stream::once(async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            InteractiveEvent::Quit
+        }))
+        .boxed();
     let Some(ansi) = run_fixture(document, events).await? else {
         return Ok(());
     };
