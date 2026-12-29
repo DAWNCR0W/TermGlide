@@ -1,4 +1,4 @@
-//! Real-engine CLI coverage for the external Chrome DOM output boundary.
+//! Real-engine CLI coverage for DOM and visible text dumps.
 
 use std::error::Error;
 use std::fs;
@@ -33,7 +33,8 @@ fn chrome_cli_e2e_dumps_dom_and_fails_closed_on_dom_quota() -> TestResult {
     };
 
     let mut temp_root = TestTempRoot::new()?;
-    let checks = run_dom_checks(&executable, temp_root.path());
+    let checks = run_dom_checks(&executable, temp_root.path())
+        .and_then(|()| run_visible_text_checks(&executable, temp_root.path()));
     let cleanup = temp_root.verify_empty_and_remove();
 
     match (checks, cleanup) {
@@ -85,6 +86,34 @@ fn run_dom_checks(executable: &Path, temp_root: &Path) -> TestResult {
             output_report(&quota)
         )));
     }
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_visible_text_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    let fixture = concat!(
+        "data:text/html;charset=utf-8,",
+        "%3Ctitle%3EHidden%3C/title%3E%3Cspan%20hidden%3EHidden%3C/span%3E",
+        "%3Cmain%3E%ED%95%9C%EA%B8%80%3Cbr%3E%1B%5B2J%F0%9F%A6%80%3C/main%3E"
+    );
+    let expected = "한글\n [2J🦀";
+    let mut dump = chrome_command(temp_root, executable);
+    dump.args(["dump", "--format", "text", "--data-limit"])
+        .arg(expected.len().to_string())
+        .arg(fixture);
+    let dump = run_bounded_child(dump, "visible text dump")?;
+    require_success(&dump, "visible text dump")?;
+    assert_eq!(dump.stdout.bytes, expected.as_bytes());
+    assert_temp_root_empty(temp_root)?;
+
+    let mut quota = chrome_command(temp_root, executable);
+    quota
+        .args(["dump", "--format", "text", "--data-limit"])
+        .arg((expected.len() - 1).to_string())
+        .arg(fixture);
+    let quota = run_bounded_child(quota, "visible text quota")?;
+    require_failure_with_stderr(&quota, "visible text quota", "exceeds the output limit")?;
+    assert!(quota.stdout.bytes.is_empty());
     assert_temp_root_empty(temp_root)?;
     Ok(())
 }

@@ -2,6 +2,13 @@
 
 All notable changes to TermGlide are recorded here. The project follows Semantic Versioning.
 
+## Unreleased
+
+- Read and search wrapped page text with `r`, filter web links with `f`, and use `[` or `]` for history.
+- Start with `--reader` or use `dump --format text` for bounded plain-text output.
+- Keep printable shortcuts in focused editors and support Unicode editing and paste in the address bar.
+- Refresh delayed page updates, reserve the status row for controls, and reduce redundant ANSI output.
+
 ## [1.0.0] - 2026-08-06
 
 ### Added

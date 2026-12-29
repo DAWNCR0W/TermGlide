@@ -1,8 +1,11 @@
 //! Reusable application surfaces for TermGlide hosts.
 
+mod address_bar;
 pub mod external;
 pub mod external_interactive;
 pub mod interactive;
+mod links;
+mod reader;
 
 pub use external_interactive::{
     ExternalInteractiveCleanupError, ExternalInteractiveError, ExternalInteractiveExitReason,

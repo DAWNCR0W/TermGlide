@@ -1377,6 +1377,22 @@ impl CdpSession {
         session_id: Option<&str>,
         delta: i32,
     ) -> Result<(), CdpError> {
+        if self
+            .try_navigate_history_delta_for(session_id, delta, false)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(CdpError::InvalidInput)
+        }
+    }
+
+    async fn try_navigate_history_delta_for(
+        &mut self,
+        session_id: Option<&str>,
+        delta: i32,
+        skip_initial_blank: bool,
+    ) -> Result<bool, CdpError> {
         if delta == 0 {
             return Err(CdpError::InvalidInput);
         }
@@ -1397,13 +1413,24 @@ impl CdpSession {
             .get("entries")
             .and_then(Value::as_array)
             .ok_or(CdpError::InvalidResponse("entries"))?;
+        if !usize::try_from(current_index).is_ok_and(|index| index < entries.len()) {
+            return Err(CdpError::InvalidResponse("currentIndex"));
+        }
         let target_index = current_index
             .checked_add(i64::from(delta))
             .ok_or(CdpError::InvalidInput)?;
-        let entry = usize::try_from(target_index)
+        let Some(entry) = usize::try_from(target_index)
             .ok()
             .and_then(|index| entries.get(index))
-            .ok_or(CdpError::InvalidInput)?;
+        else {
+            return Ok(false);
+        };
+        if skip_initial_blank
+            && target_index == 0
+            && entry.get("url").and_then(Value::as_str) == Some("about:blank")
+        {
+            return Ok(false);
+        }
         let entry_id = entry
             .get("id")
             .and_then(Value::as_i64)
@@ -1414,7 +1441,7 @@ impl CdpSession {
             json!({ "entryId": entry_id }),
         )
         .await
-        .map(|_| ())
+        .map(|_| true)
     }
 
     async fn send_optional_session(
@@ -1577,7 +1604,47 @@ impl CdpTargetSession<'_> {
             .navigate_history_delta_for(Some(&self.session_id), delta)
             .await
     }
+
+    /// Returns false at a history boundary, including the initial blank tab.
+    /// Acceptance of the command does not imply that the destination has loaded.
+    pub async fn try_navigate_history_delta(&mut self, delta: i32) -> Result<bool, CdpError> {
+        self.connection
+            .try_navigate_history_delta_for(Some(&self.session_id), delta, true)
+            .await
+    }
+
+    /// Keep printable keys on the page when a text editor has focus. Only the
+    /// boolean result crosses the protocol boundary, never field contents.
+    pub async fn focused_editable(&mut self) -> Result<bool, CdpError> {
+        let evaluation = self.runtime_evaluate(FOCUSED_EDITABLE, true).await?;
+        if evaluation.exception_details.is_some() {
+            return Err(CdpError::InvalidResponse("editable focus"));
+        }
+        evaluation
+            .result
+            .get("value")
+            .and_then(Value::as_bool)
+            .ok_or(CdpError::InvalidResponse("editable focus"))
+    }
 }
+
+// An inaccessible frame may contain a focused editor. Preserve typing there.
+const FOCUSED_EDITABLE: &str = r#"(() => {
+    let element = document.activeElement;
+    for (let depth = 0; element && depth < 64; depth++) {
+        if (element.shadowRoot?.activeElement) {
+            element = element.shadowRoot.activeElement;
+        } else if (element.localName === 'iframe' || element.localName === 'frame') {
+            const inner = element.contentDocument;
+            if (!inner) return true;
+            element = inner.activeElement;
+        } else {
+            return element.isContentEditable === true ||
+                element.matches('textarea, input, [role="textbox"], [role="searchbox"]');
+        }
+    }
+    return element !== null;
+})()"#;
 
 async fn open_socket(endpoint: &str, limits: &CdpLimits) -> Result<Socket, CdpError> {
     let config = WebSocketConfig::default()
@@ -1948,6 +2015,82 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn target_history_skips_initial_blank_and_stops_at_boundaries() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            for (current, expected_entry) in [(1, None), (2, Some(20)), (1, Some(30)), (2, None)] {
+                let request = receive_json(&mut socket).await?;
+                assert_eq!(request["method"], "Page.getNavigationHistory");
+                assert_eq!(request["sessionId"], "target");
+                let reply = json!({
+                    "id": request_id(&request)?,
+                    "result": {
+                        "currentIndex": current,
+                        "entries": [
+                            {"id": 10, "url": "about:blank"},
+                            {"id": 20, "url": "https://example.com/"},
+                            {"id": 30, "url": "https://example.com/#part"}
+                        ]
+                    }
+                });
+                socket.send(Message::Text(reply.to_string().into())).await?;
+                if let Some(expected_entry) = expected_entry {
+                    let navigate = receive_json(&mut socket).await?;
+                    assert_eq!(navigate["method"], "Page.navigateToHistoryEntry");
+                    assert_eq!(navigate["sessionId"], "target");
+                    assert_eq!(navigate["params"]["entryId"], expected_entry);
+                    let reply = json!({"id": request_id(&navigate)?, "result": {}});
+                    socket.send(Message::Text(reply.to_string().into())).await?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        let mut target = session.session("target")?;
+        assert!(!target.try_navigate_history_delta(-1).await?);
+        assert!(target.try_navigate_history_delta(-1).await?);
+        assert!(target.try_navigate_history_delta(1).await?);
+        assert!(!target.try_navigate_history_delta(1).await?);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn target_editable_focus_requires_a_boolean_without_exception() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            for result in [
+                json!({"result": {"type":"boolean", "value": true}}),
+                json!({"result": {"type":"boolean", "value": false}}),
+                json!({"result": {"type":"string", "value": "true"}}),
+                json!({"result": {"type":"boolean", "value": false}, "exceptionDetails": {}}),
+            ] {
+                let request = receive_json(&mut socket).await?;
+                assert_eq!(request["method"], "Runtime.evaluate");
+                assert_eq!(request["sessionId"], "target");
+                assert_eq!(request["params"]["returnByValue"], true);
+                let reply = json!({"id": request_id(&request)?, "result": result});
+                socket.send(Message::Text(reply.to_string().into())).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        let mut target = session.session("target")?;
+        assert!(target.focused_editable().await?);
+        assert!(!target.focused_editable().await?);
+        assert!(matches!(
+            target.focused_editable().await,
+            Err(CdpError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            target.focused_editable().await,
+            Err(CdpError::InvalidResponse(_))
+        ));
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]

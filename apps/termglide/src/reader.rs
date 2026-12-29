@@ -1,0 +1,449 @@
+//! Read-only text from a single page snapshot. Byte ranges keep the original
+//! reading position available when a resize changes line breaks.
+
+use std::io::{self, Write};
+use std::ops::Range;
+
+use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, MouseButton};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::address_bar::{AddressBar, Edit};
+
+const MAX_BYTES: usize = 128 * 1024;
+const MAX_LINE_WIDTH: usize = 88;
+const MAX_QUERY_BYTES: usize = 256;
+
+struct Search {
+    // Offsets into the snapshot remain valid when the viewport reflows.
+    matches: Vec<usize>,
+    current: usize,
+}
+
+pub(crate) struct Reader {
+    text: String,
+    lines: Vec<Range<usize>>,
+    top: usize,
+    columns: usize,
+    rows: usize,
+    margin: usize,
+    prompt: Option<AddressBar>,
+    search: Option<Search>,
+}
+
+impl Reader {
+    pub(crate) fn new(text: &str, columns: u16, rows: u16) -> Self {
+        let mut reader = Self {
+            text: sanitize(text),
+            lines: Vec::new(),
+            top: 0,
+            columns: 0,
+            rows: 0,
+            margin: 0,
+            prompt: None,
+            search: None,
+        };
+        reader.resize(columns, rows);
+        reader
+    }
+
+    pub(crate) fn resize(&mut self, columns: u16, rows: u16) {
+        let keep_match = self
+            .match_line()
+            .is_some_and(|line| (self.top..self.top + self.rows).contains(&line));
+        self.rows = usize::from(rows);
+        let columns = usize::from(columns);
+        if columns != self.columns || self.lines.is_empty() {
+            let anchor = self.lines.get(self.top).map_or(0, |line| line.start);
+            self.columns = columns;
+            let padding = if columns >= 40 { 2 } else { 0 };
+            let width = columns.saturating_sub(2 * padding).clamp(1, MAX_LINE_WIDTH);
+            self.margin = columns.saturating_sub(width) / 2;
+            self.lines = wrap(&self.text, width);
+            self.top = self.line_at(anchor);
+        }
+        self.top = self.top.min(self.last_top());
+        // Near the bottom of a document a match is often below the top row.
+        // Keep a visible selection on-screen when the window gets shorter.
+        if keep_match
+            && self
+                .match_line()
+                .is_some_and(|line| !(self.top..self.top + self.rows).contains(&line))
+        {
+            self.show_match();
+        }
+    }
+
+    pub(crate) fn jump_to_article(&mut self, anchor: &str) {
+        let prefix = sanitize(anchor);
+        if !prefix.is_empty()
+            && let Some(offset) = self.text.find(&prefix)
+        {
+            self.top = self.line_at(offset).min(self.last_top());
+        }
+    }
+
+    fn last_top(&self) -> usize {
+        self.lines.len().saturating_sub(self.rows.max(1))
+    }
+
+    fn line_at(&self, offset: usize) -> usize {
+        self.lines
+            .partition_point(|line| line.start <= offset)
+            .saturating_sub(1)
+    }
+
+    pub(crate) fn handle_input(&mut self, input: &InputEvent) -> bool {
+        if let Some(prompt) = &mut self.prompt {
+            let extra = match input {
+                InputEvent::Paste(text) => text.len(),
+                InputEvent::Key {
+                    code: KeyCode::Character(ch),
+                    modifiers,
+                    ..
+                } if !modifiers.contains(Modifiers::CONTROL) => ch.len_utf8(),
+                _ => 0,
+            };
+            if prompt.text().len() + extra > MAX_QUERY_BYTES {
+                return true;
+            }
+            match prompt.edit(input) {
+                Edit::Submit => {
+                    let query = sanitize(prompt.text());
+                    self.prompt = None;
+                    self.find(&query);
+                }
+                Edit::Cancel => self.prompt = None,
+                Edit::Redraw | Edit::None => {}
+            }
+            return true;
+        }
+        if let InputEvent::Key {
+            code: KeyCode::Character(ch),
+            modifiers,
+            kind,
+            ..
+        } = input
+            && *kind != KeyEventKind::Release
+            && !modifiers.intersects(
+                Modifiers::CONTROL
+                    | Modifiers::ALT
+                    | Modifiers::SUPER
+                    | Modifiers::META
+                    | Modifiers::HYPER,
+            )
+        {
+            match ch {
+                '/' => {
+                    self.prompt = Some(AddressBar::default());
+                    return true;
+                }
+                'n' | 'N' => {
+                    if let Some(search) = &mut self.search
+                        && !search.matches.is_empty()
+                    {
+                        let count = search.matches.len();
+                        let backwards = *ch == 'N' || modifiers.contains(Modifiers::SHIFT);
+                        search.current = if backwards {
+                            (search.current + count - 1) % count
+                        } else {
+                            (search.current + 1) % count
+                        };
+                        self.show_match();
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        self.scroll(input)
+    }
+
+    fn find(&mut self, query: &str) {
+        if query.is_empty() {
+            self.search = None;
+            return;
+        }
+        // ASCII folding preserves byte offsets and leaves Korean text intact.
+        let matches: Vec<_> = self
+            .text
+            .to_ascii_lowercase()
+            .match_indices(&query.to_ascii_lowercase())
+            .map(|(offset, _)| offset)
+            .collect();
+        let start = self.lines[self.top].start;
+        let current = matches.partition_point(|&offset| offset < start);
+        let current = if current < matches.len() { current } else { 0 };
+        self.search = Some(Search { matches, current });
+        self.show_match();
+    }
+
+    fn match_line(&self) -> Option<usize> {
+        let search = self.search.as_ref()?;
+        search
+            .matches
+            .get(search.current)
+            .map(|&offset| self.line_at(offset))
+    }
+
+    fn show_match(&mut self) {
+        if let Some(line) = self.match_line() {
+            self.top = line.min(self.last_top());
+        }
+    }
+
+    fn scroll(&mut self, input: &InputEvent) -> bool {
+        let page = self.rows.saturating_sub(1).max(1);
+        let next = match input {
+            InputEvent::Key {
+                code,
+                modifiers,
+                kind,
+                ..
+            } => {
+                if *kind == KeyEventKind::Release {
+                    return false;
+                }
+                match code {
+                    KeyCode::Up => self.top.saturating_sub(1),
+                    KeyCode::Down => self.top + 1,
+                    KeyCode::Left | KeyCode::PageUp => self.top.saturating_sub(page),
+                    KeyCode::Character(' ') if modifiers.contains(Modifiers::SHIFT) => {
+                        self.top.saturating_sub(page)
+                    }
+                    KeyCode::Right | KeyCode::PageDown | KeyCode::Character(' ') => self.top + page,
+                    KeyCode::Home => 0,
+                    KeyCode::End => self.last_top(),
+                    _ => return false,
+                }
+            }
+            InputEvent::Mouse {
+                button: MouseButton::WheelUp,
+                ..
+            } => self.top.saturating_sub(3),
+            InputEvent::Mouse {
+                button: MouseButton::WheelDown,
+                ..
+            } => self.top + 3,
+            _ => return false,
+        };
+        self.top = next.min(self.last_top());
+        true
+    }
+
+    pub(crate) fn draw(&self, writer: &mut (impl Write + ?Sized)) -> io::Result<()> {
+        let highlight = self.match_line();
+        for row in 0..self.rows {
+            write!(writer, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
+            if let Some(range) = self.lines.get(self.top + row).filter(|_| self.columns > 0) {
+                let line = &self.text[range.clone()];
+                // A one-column terminal cannot display a wide grapheme.
+                let line = if line.width() > self.columns - 2 * self.margin {
+                    "?"
+                } else {
+                    line
+                };
+                write!(writer, "{:width$}", "", width = self.margin)?;
+                if highlight == Some(self.top + row) {
+                    write!(writer, "\x1b[7m{line}\x1b[0m")?;
+                } else {
+                    writer.write_all(line.as_bytes())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(&self) -> String {
+        if let Some(prompt) = &self.prompt {
+            let query = sanitize(prompt.text());
+            return format!("Find /{query}  Enter Jump  Esc Cancel  Ctrl-C Quit");
+        }
+        if let Some(search) = &self.search {
+            if search.matches.is_empty() {
+                return "No matches  / Find  r/Esc Back  Ctrl-C Quit".to_owned();
+            }
+            return format!(
+                "Match {}/{}  n/N Next/Prev  / Find  r/Esc Back  Ctrl-C Quit",
+                search.current + 1,
+                search.matches.len()
+            );
+        }
+        let total = self.lines.len();
+        let end = (self.top + self.rows).min(total);
+        let percent = if total == 0 { 100 } else { end * 100 / total };
+        format!(
+            "Read {percent}%  {end}/{total}  / Find  r/Esc Back  Ctrl-C Quit  Arrows  PgUp/PgDn"
+        )
+    }
+}
+
+fn sanitize(input: &str) -> String {
+    let input = &input[..input.floor_char_boundary(MAX_BYTES)];
+    let mut text = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if text.ends_with(' ') {
+                    text.pop();
+                }
+                if !text.is_empty() && !text.ends_with("\n\n") {
+                    text.push('\n');
+                }
+            }
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => {}
+            c if c == '\t' || (!c.is_control() && c.is_whitespace()) => {
+                if !text.is_empty() && !text.ends_with([' ', '\n']) {
+                    text.push(' ');
+                }
+            }
+            c if !c.is_control() => text.push(c),
+            _ => {}
+        }
+    }
+    text.truncate(text.trim_end().len());
+    text
+}
+
+fn wrap(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for paragraph in text.split('\n') {
+        let mut rest = paragraph;
+        if rest.is_empty() {
+            lines.push(start..start);
+        }
+        while !rest.is_empty() {
+            let mut used = 0;
+            let mut last_space = None;
+            let mut end = rest.len();
+            for (index, cluster) in rest.grapheme_indices(true) {
+                if cluster == " " {
+                    last_space = Some(index);
+                }
+                let cells = cluster.width();
+                if used + cells > width {
+                    // Prefer a word break. Long words and CJK text can still
+                    // wrap between whole graphemes on a narrow screen.
+                    end = last_space.unwrap_or(index);
+                    if end == 0 {
+                        end = cluster.len();
+                    }
+                    break;
+                }
+                used += cells;
+            }
+            lines.push(start..start + end);
+            let tail = &rest[end..];
+            rest = tail.strip_prefix(' ').unwrap_or(tail);
+            start += end + tail.len() - rest.len();
+        }
+        start += 1;
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key {
+            code,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Press,
+            shifted_key: None,
+            base_layout_key: None,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn search_wraps_and_keeps_the_selected_match_after_resize() -> io::Result<()> {
+        let mut reader = Reader::new("intro\n한글 A\nmore\n한글 a", 12, 1);
+        assert!(reader.handle_input(&key(KeyCode::Character('/'))));
+        assert!(reader.handle_input(&InputEvent::Paste("한글 a".into())));
+        assert!(reader.handle_input(&key(KeyCode::Enter)));
+        assert!(reader.status().starts_with("Match 1/2"));
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[7m한글 A\x1b[0m"));
+        assert!(reader.handle_input(&key(KeyCode::Character('N'))));
+        assert!(reader.status().starts_with("Match 2/2"));
+        reader.resize(4, 1);
+        output.clear();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[7m한글\x1b[0m"));
+        assert!(reader.handle_input(&key(KeyCode::Character('n'))));
+        assert!(reader.status().starts_with("Match 1/2"));
+        Ok(())
+    }
+
+    #[test]
+    fn jumping_to_an_article_keeps_the_whole_document_available() {
+        let mut reader = Reader::new("Menu\nLinks\n제목\n\nHello\nMore", 40, 2);
+        reader.jump_to_article("제목\n\nHello");
+        assert_eq!(reader.top, 2);
+        reader.handle_input(&key(KeyCode::Home));
+        assert_eq!(reader.top, 0);
+    }
+
+    #[test]
+    fn shrinking_a_window_keeps_a_visible_match_in_view() -> io::Result<()> {
+        let mut reader = Reader::new("first\nsecond\nthird\n마지막", 60, 8);
+        reader.find("마지막");
+        reader.resize(12, 2);
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[7m마지막\x1b[0m"));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_consumes_shortcuts_and_cancel_preserves_the_view() {
+        let mut reader = Reader::new("first\nsecond", 12, 1);
+        reader.handle_input(&key(KeyCode::Down));
+        reader.handle_input(&key(KeyCode::Character('/')));
+        assert!(reader.handle_input(&key(KeyCode::Character('r'))));
+        assert!(reader.handle_input(&key(KeyCode::Character('n'))));
+        assert!(reader.status().starts_with("Find /rn"));
+        assert!(reader.handle_input(&key(KeyCode::Escape)));
+        assert_eq!(reader.top, 1);
+        assert!(!reader.handle_input(&key(KeyCode::Escape)));
+        reader.handle_input(&key(KeyCode::Character('/')));
+        reader.handle_input(&key(KeyCode::Character('x')));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert!(reader.status().starts_with("No matches"));
+        assert_eq!(reader.top, 1);
+    }
+
+    #[test]
+    fn prompt_limits_input_and_removes_terminal_and_bidi_controls() {
+        let mut reader = Reader::new("safe", 12, 1);
+        reader.handle_input(&key(KeyCode::Character('/')));
+        reader.handle_input(&InputEvent::Paste("x".repeat(MAX_QUERY_BYTES + 1)));
+        assert!(reader.status().starts_with("Find / "));
+        reader.handle_input(&InputEvent::Paste("x".repeat(MAX_QUERY_BYTES)));
+        reader.handle_input(&key(KeyCode::Character('!')));
+        assert!(!reader.status().contains('!'));
+        let mut clear = key(KeyCode::Character('u'));
+        if let InputEvent::Key { modifiers, .. } = &mut clear {
+            *modifiers = Modifiers::CONTROL;
+        }
+        reader.handle_input(&clear);
+        reader.handle_input(&InputEvent::Paste("\x1b[2J".into()));
+        reader.handle_input(&InputEvent::Paste("sa\u{202e}fe".into()));
+        assert!(reader.status().starts_with("Find /safe "));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert!(reader.status().starts_with("Match 1/1"));
+    }
+}

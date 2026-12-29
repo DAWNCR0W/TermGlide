@@ -944,8 +944,10 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
         return full_redraw(next);
     }
     let mut operations = Vec::new();
+    let mut last_style = None;
     for row in 0..next.rows {
         let mut column = 0u16;
+        let mut written_until = None;
         while column < next.columns {
             let before = previous.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
             let after = next.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
@@ -957,10 +959,17 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
                 column += 1;
                 continue;
             }
-            operations.push(TerminalOp::MoveTo { column, row });
-            operations.push(style_operation(after));
+            // A style change leaves the cursor at the end of the preceding run.
+            // Always position explicitly on a new row, even after a full-width write.
+            if written_until != Some(column) {
+                operations.push(TerminalOp::MoveTo { column, row });
+            }
             let mut text = String::new();
             let style = (after.foreground, after.background, after.attributes);
+            if last_style != Some(style) {
+                operations.push(style_operation(after));
+                last_style = Some(style);
+            }
             while column < next.columns {
                 let old = previous.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
                 let cell = next.get(column, row).ok_or(SurfaceError::OutOfBounds)?;
@@ -978,6 +987,7 @@ pub fn diff(previous: &Surface, next: &Surface) -> Result<Vec<TerminalOp>, Surfa
                 });
             }
             operations.push(TerminalOp::Write(text));
+            written_until = Some(column);
         }
     }
     if !operations.is_empty() {
@@ -1010,6 +1020,8 @@ pub fn encode_operations_bounded(
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, SurfaceError> {
     let mut output = Vec::new();
+    let mut previous_style = None;
+    let mut style_bytes = Vec::new();
     for operation in operations {
         match operation {
             TerminalOp::ClearScreen => {
@@ -1025,11 +1037,19 @@ pub fn encode_operations_bounded(
                 background,
                 attributes,
             } => {
-                let mut style = Vec::with_capacity(64);
-                encode_style(&mut style, *foreground, *background, *attributes);
-                append_bounded(&mut output, &style, max_output_bytes)?;
+                let style = (*foreground, *background, *attributes);
+                if previous_style != Some(style) {
+                    style_bytes.clear();
+                    encode_style(&mut style_bytes, previous_style, style);
+                    append_bounded(&mut output, &style_bytes, max_output_bytes)?;
+                    previous_style = Some(style);
+                }
             }
             TerminalOp::Write(text) => {
+                if !text.chars().any(char::is_control) {
+                    append_bounded(&mut output, text.as_bytes(), max_output_bytes)?;
+                    continue;
+                }
                 for grapheme in text.graphemes(true) {
                     if validate_grapheme(grapheme).is_ok() {
                         append_bounded(&mut output, grapheme.as_bytes(), max_output_bytes)?;
@@ -1040,6 +1060,7 @@ pub fn encode_operations_bounded(
             }
             TerminalOp::ResetStyle => {
                 append_bounded(&mut output, b"\x1b[0m", max_output_bytes)?;
+                previous_style = Some((Color::Default, Color::Default, Attributes::empty()));
             }
         }
         ensure_output_limit(output.len(), max_output_bytes)?;
@@ -1063,10 +1084,22 @@ fn append_bounded(
 
 fn encode_style(
     output: &mut Vec<u8>,
-    foreground: Color,
-    background: Color,
-    attributes: Attributes,
+    previous: Option<(Color, Color, Attributes)>,
+    (foreground, background, attributes): (Color, Color, Attributes),
 ) {
+    if let Some((old_foreground, old_background, old_attributes)) = previous
+        && old_attributes == attributes
+    {
+        output.extend_from_slice(b"\x1b[");
+        if old_foreground != foreground {
+            encode_color(output, foreground, true);
+        }
+        if old_background != background {
+            encode_color(output, background, false);
+        }
+        output.push(b'm');
+        return;
+    }
     output.extend_from_slice(b"\x1b[0");
     for (flag, code) in [
         (Attributes::BOLD, 1),
@@ -1086,16 +1119,18 @@ fn encode_style(
 }
 
 fn encode_color(output: &mut Vec<u8>, color: Color, foreground: bool) {
+    if !output.ends_with(b"[") {
+        output.push(b';');
+    }
     let default_code = if foreground { 39 } else { 49 };
     let indexed_prefix = if foreground { 38 } else { 48 };
     match color {
-        Color::Default => output.extend_from_slice(format!(";{default_code}").as_bytes()),
+        Color::Default => output.extend_from_slice(format!("{default_code}").as_bytes()),
         Color::Indexed(index) => {
-            output.extend_from_slice(format!(";{indexed_prefix};5;{index}").as_bytes());
+            output.extend_from_slice(format!("{indexed_prefix};5;{index}").as_bytes());
         }
         Color::Rgb(red, green, blue) => {
-            output
-                .extend_from_slice(format!(";{indexed_prefix};2;{red};{green};{blue}").as_bytes());
+            output.extend_from_slice(format!("{indexed_prefix};2;{red};{green};{blue}").as_bytes());
         }
     }
 }
@@ -2168,6 +2203,61 @@ mod tests {
             project_rgba_with_limits(&rgba, Backend::Cells, 2, 1, limits),
             Err(SurfaceError::PixelLimit)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn diff_positions_after_gaps_and_wraps_but_not_between_adjacent_styles()
+    -> Result<(), Box<dyn Error>> {
+        let previous = Surface::new(5, 2, 10)?;
+        let mut next = previous.clone();
+        let mut wide = Cell::new("한")?;
+        wide.background = Color::Indexed(1);
+        let mut narrow = Cell::new("x")?;
+        narrow.background = Color::Indexed(2);
+        next.put_cell(0, 0, wide)?;
+        next.put_cell(2, 0, narrow.clone())?;
+        next.put_cell(4, 0, narrow.clone())?;
+        next.put_cell(0, 1, narrow)?;
+
+        let operations = diff(&previous, &next)?;
+        let expected = "\x1b[1;1H\x1b[0;39;48;5;1m한\x1b[48;5;2mx\x1b[1;5Hx\x1b[2;1Hx\x1b[0m";
+        assert_eq!(
+            encode_operations_bounded(&operations, expected.len())?,
+            expected.as_bytes()
+        );
+        assert!(matches!(
+            encode_operations_bounded(&operations, expected.len() - 1),
+            Err(SurfaceError::OutputLimit)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn style_changes_restore_default_colors_and_clear_removed_attributes()
+    -> Result<(), Box<dyn Error>> {
+        let style = |foreground, background, attributes| TerminalOp::SetStyle {
+            foreground,
+            background,
+            attributes,
+        };
+        let bold = style(
+            Color::Rgb(1, 2, 3),
+            Color::Indexed(4),
+            super::Attributes::BOLD,
+        );
+        let operations = [
+            bold.clone(),
+            bold,
+            style(Color::Default, Color::Indexed(4), super::Attributes::BOLD),
+            style(Color::Default, Color::Default, super::Attributes::BOLD),
+            style(Color::Default, Color::Default, super::Attributes::empty()),
+            TerminalOp::ResetStyle,
+        ];
+        assert_eq!(
+            encode_operations(&operations)?,
+            b"\x1b[0;1;38;2;1;2;3;48;5;4m\x1b[39m\x1b[49m\x1b[0;39;49m\x1b[0m"
+        );
         Ok(())
     }
 

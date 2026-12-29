@@ -1,9 +1,9 @@
 # Architecture
 
-TermGlide 1.0 has a single rendering pipeline:
+TermGlide uses one local Chrome session for graphics and text.
 
 ```text
-CLI/config -> isolated Chrome process -> loopback CDP -> PNG/DOM/accessibility data
+CLI/config -> isolated Chrome process -> loopback CDP -> PNG/DOM/text/accessibility data
            -> bounded terminal projection -> ANSI output
 ```
 
@@ -30,6 +30,20 @@ CLI/config -> isolated Chrome process -> loopback CDP -> PNG/DOM/accessibility d
    back into CDP keyboard, mouse, wheel, focus, and resize operations.
 5. The CDP connection, Chrome process, temporary profile, and terminal state are cleaned up on every
    exit path. Combined operation/cleanup failures retain both causes.
+
+## Live views
+
+The final terminal row belongs to the controls. Frame projection and pointer translation
+use the same remaining rows. A burst of keystrokes can share a screenshot. Follow-up
+captures start at 80 ms and back off to one second while the image is static. Unchanged
+frames generate no terminal output. The loop also drains page events to track top-level
+navigation and bound the number of queued notifications.
+
+The address bar, reader, link picker and help consume their own input locally. The page
+keeps running behind these views. Returning to graphics invalidates the previous cell
+baseline so that text panels leave no stale rows. The reader uses a bounded snapshot of
+the main document’s rendered text. The picker validates HTTP(S) destinations in Rust and
+displays the destination origin ahead of the page-supplied label.
 
 ## Product boundaries
 

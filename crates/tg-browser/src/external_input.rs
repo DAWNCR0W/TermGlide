@@ -217,6 +217,7 @@ pub enum ExternalInputAction {
         kind: ExternalKeyEventKind,
         key: String,
         modifiers: u8,
+        text: Option<String>,
     },
     Pointer {
         kind: ExternalPointerKind,
@@ -384,18 +385,31 @@ impl ExternalInputAdapter {
         text: Option<&str>,
     ) -> Result<Vec<ExternalInputAction>, ExternalInputError> {
         let key = cdp_key_name(code, shifted_key, text)?;
+        let plain_typing = (modifiers - Modifiers::SHIFT).is_empty();
         let modifiers = cdp_modifier_mask(modifiers)?;
         let kind = match kind {
             KeyEventKind::Press => ExternalKeyEventKind::Down,
             KeyEventKind::Repeat => ExternalKeyEventKind::Repeat,
             KeyEventKind::Release => ExternalKeyEventKind::Up,
         };
+        let text = text.filter(|_| !matches!(kind, ExternalKeyEventKind::Up));
+        // CDP handles ordinary typing as the default action of keydown. A separate
+        // insertText would bypass preventDefault and insert spaces twice.
+        let native_text = text.filter(|value| {
+            matches!(code, KeyCode::Character(_))
+                && plain_typing
+                && single_printable_character(value).is_some()
+        });
+        if let Some(text) = native_text {
+            validate_text(text, self.limits)?;
+        }
         let mut actions = vec![ExternalInputAction::Key {
             kind,
             key,
             modifiers,
+            text: native_text.map(str::to_owned),
         }];
-        if !matches!(kind, ExternalKeyEventKind::Up)
+        if native_text.is_none()
             && let Some(text) = text
         {
             actions.extend(self.text_actions(text)?);
@@ -573,6 +587,7 @@ async fn send_action(
             kind,
             key,
             modifiers,
+            text,
         } => {
             let mut parameters = Map::new();
             parameters.insert("type".to_owned(), Value::String(kind.cdp_type().to_owned()));
@@ -584,7 +599,7 @@ async fn send_action(
                 parameters.insert("windowsVirtualKeyCode".to_owned(), Value::from(virtual_key));
             }
             if !matches!(kind, ExternalKeyEventKind::Up)
-                && let Some(text) = cdp_activation_text(&key)
+                && let Some(text) = text.as_deref().or_else(|| cdp_activation_text(&key))
             {
                 parameters.insert("text".to_owned(), Value::String(text.to_owned()));
                 parameters.insert("unmodifiedText".to_owned(), Value::String(text.to_owned()));
@@ -735,6 +750,7 @@ mod tests {
                     kind: ExternalKeyEventKind::Repeat,
                     key: "X".to_owned(),
                     modifiers: 9,
+                    text: None,
                 },
                 ExternalInputAction::InsertText {
                     text: "X".to_owned(),

@@ -22,11 +22,14 @@ use tg_platform::{PlatformError, TerminalGuard, shutdown_signal};
 use tg_terminal::{
     Backend, ExternalFrameDecodeLimits, ExternalFrameError, ExternalFrameOptions,
     ExternalFrameSequence, ExternalFrameSequenceLimits, ExternalFrameSequenceOutput, InputEvent,
-    KeyCode, KeyEventKind, ProjectionLimits, Surface, TerminalBackendFeedback,
-    TerminalCapabilities, TerminalTransactionControl,
+    KeyEventKind, ProjectionLimits, Surface, TerminalBackendFeedback, TerminalCapabilities,
+    TerminalTransactionControl,
 };
 use thiserror::Error;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use tokio::time::Instant;
+
+mod controls;
+use controls::{Action, Controls, View, handle_input};
 use url::Url;
 
 use crate::external::{ExternalEnginePolicies, ExternalRenderRequest};
@@ -35,6 +38,26 @@ use crate::interactive::{
 };
 
 const ABOUT_BLANK: &str = "about:blank";
+
+/// Preferences for a live terminal. The reusable host API uses the product defaults.
+pub struct InteractiveOptions {
+    pub search_template: String,
+    pub reader: bool,
+}
+
+impl Default for InteractiveOptions {
+    fn default() -> Self {
+        Self {
+            search_template: tg_config::BrowserConfig::default().default_search,
+            reader: false,
+        }
+    }
+}
+
+// The last line belongs to the browser, never to a link underneath it.
+fn page_rows(rows: u16) -> u16 {
+    rows.saturating_sub(1).max(1)
+}
 
 /// Bounded configuration for one interactive external-Chrome journey.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,16 +478,14 @@ struct ExternalInteractiveState {
     layout_density: Option<LayoutDensity>,
     input: ExternalInputAdapter,
     frame: ExternalInteractiveFrameAdapter,
-    /// Address bar mode: when true, input is captured for URL entry
-    address_bar_active: bool,
-    /// Buffer for URL input in address bar mode
-    address_bar_buffer: String,
+    controls: Controls,
 }
 
 impl ExternalInteractiveState {
     fn from_request(
         request: &ExternalRenderRequest,
         limits: &ExternalInteractiveLimits,
+        options: InteractiveOptions,
     ) -> Result<Self, ExternalInteractiveError> {
         limits.validate()?;
         if request.terminal_columns == 0 || request.terminal_rows == 0 {
@@ -483,7 +504,8 @@ impl ExternalInteractiveState {
             });
         }
 
-        let target = Url::parse(&request.target)?;
+        let home = request.target == "about:newtab";
+        let target = Url::parse(if home { ABOUT_BLANK } else { &request.target })?;
         if !target.username().is_empty() || target.password().is_some() {
             return Err(ExternalInteractiveError::TargetCredentialsDisallowed);
         }
@@ -534,7 +556,7 @@ impl ExternalInteractiveState {
             request.capabilities,
             request.backend,
             request.terminal_columns,
-            request.terminal_rows,
+            page_rows(request.terminal_rows),
             limits.frame_decode,
             projection_limits,
             sequence_limits,
@@ -552,8 +574,7 @@ impl ExternalInteractiveState {
             layout_density,
             input,
             frame,
-            address_bar_active: false,
-            address_bar_buffer: String::new(),
+            controls: Controls::new(options, home),
         })
     }
 
@@ -615,7 +636,12 @@ impl ExternalInteractiveState {
         rows: u16,
         control: &TerminalTransactionControl<'_>,
     ) -> Result<(), ExternalInteractiveError> {
-        let _resized = self.frame.resize_controlled(columns, rows, control)?;
+        let _resized = self
+            .frame
+            .resize_controlled(columns, page_rows(rows), control)?;
+        if let View::Reader(reader) = &mut self.controls.view {
+            reader.resize(columns, rows.saturating_sub(1));
+        }
         self.viewport = viewport;
         self.launch_options.viewport = Some(viewport);
         self.columns = columns;
@@ -640,21 +666,6 @@ impl ExternalInteractiveState {
     }
 }
 
-/// Navigate to a URL via the CDP Page.navigate command.
-async fn navigate_to_url(
-    running: &mut RunningExternalEngine,
-    url: &str,
-) -> Result<(), ExternalInteractiveError> {
-    let session_id = running.target_session_id.clone();
-    let mut target = running.cdp.session(session_id)?;
-    let navigation = target.navigate(url).await?;
-    if let Some(message) = navigation.error_text.filter(|m| !m.is_empty()) {
-        return Err(ExternalInteractiveError::NavigationFailed { message });
-    }
-    target.wait_for_load().await?;
-    Ok(())
-}
-
 struct RunningExternalEngine {
     process: ExternalEngineProcess,
     cdp: CdpSession,
@@ -668,7 +679,7 @@ struct RunningExternalEngine {
 /// with [`ExternalInteractiveError::UnsupportedEvent`].
 pub async fn run_external_interactive<S, W>(
     request: ExternalRenderRequest,
-    mut events: S,
+    events: S,
     writer: &mut W,
     cancellation: &Cancellation,
     limits: ExternalInteractiveLimits,
@@ -677,7 +688,31 @@ where
     S: Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin,
     W: Write + ?Sized,
 {
-    let mut state = ExternalInteractiveState::from_request(&request, &limits)?;
+    run_with_options(
+        request,
+        events,
+        writer,
+        cancellation,
+        limits,
+        InteractiveOptions::default(),
+    )
+    .await
+}
+
+async fn run_with_options<S, W>(
+    request: ExternalRenderRequest,
+    mut events: S,
+    writer: &mut W,
+    cancellation: &Cancellation,
+    limits: ExternalInteractiveLimits,
+    options: InteractiveOptions,
+) -> Result<ExternalInteractiveReport, ExternalInteractiveError>
+where
+    S: Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin,
+    W: Write + ?Sized,
+{
+    let start_reader = options.reader && request.target != "about:newtab";
+    let mut state = ExternalInteractiveState::from_request(&request, &limits, options)?;
     if cancellation.is_cancelled() {
         return Ok(ExternalInteractiveReport {
             reason: ExternalInteractiveExitReason::Cancelled,
@@ -687,7 +722,10 @@ where
         });
     }
 
-    let mut running = Some(open_running_engine(&state, &limits, cancellation).await?);
+    let mut running = Some(open_running_engine(&mut state, &limits, cancellation).await?);
+    if start_reader && let Some(engine) = &mut running {
+        state.open_reader(engine).await;
+    }
     let operation = run_loop(
         &mut running,
         &mut state,
@@ -713,6 +751,16 @@ pub async fn run_external_interactive_terminal(
     cancellation: &Cancellation,
     limits: ExternalInteractiveLimits,
 ) -> Result<ExternalInteractiveReport, ExternalInteractiveError> {
+    run_terminal_with_options(request, cancellation, limits, InteractiveOptions::default()).await
+}
+
+/// Run through the real terminal guard with preferences from the CLI.
+pub async fn run_terminal_with_options(
+    request: ExternalRenderRequest,
+    cancellation: &Cancellation,
+    limits: ExternalInteractiveLimits,
+    options: InteractiveOptions,
+) -> Result<ExternalInteractiveReport, ExternalInteractiveError> {
     let mut guard = TerminalGuard::enter_buttons_only()?;
     // Watch for Ctrl-C / SIGTERM / SIGHUP and cancel the loop so the browser, CDP
     // connection, and terminal state are cleaned up when the process is signalled.
@@ -726,230 +774,19 @@ pub async fn run_external_interactive_terminal(
     let operation = {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
-        run_external_interactive(
+        run_with_options(
             request,
             external_crossterm_events(),
             &mut writer,
             cancellation,
             limits,
+            options,
         )
         .await
     };
     signal_task.abort();
     let restore = guard.restore();
     preserve_terminal_restore(operation, restore)
-}
-
-const ADDRESS_BAR_PREFIX: &str = "URL (Esc)> ";
-const STATUS_BAR_TEXT: &str = " g URL | +/- Zoom | l Reload | Ctrl-C Quit | Mouse Click/Scroll | Tab/Enter Activate | Arrows/PgUp/PgDn Scroll ";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddressBarEdit {
-    None,
-    Redraw,
-    Submit,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddressInputDisposition {
-    Forward,
-    Handled,
-    HandledAndRender,
-}
-
-fn edit_address_bar(buffer: &mut String, code: &KeyCode, kind: KeyEventKind) -> AddressBarEdit {
-    if matches!(kind, KeyEventKind::Release) {
-        return AddressBarEdit::None;
-    }
-    match code {
-        KeyCode::Enter if matches!(kind, KeyEventKind::Press) => AddressBarEdit::Submit,
-        KeyCode::Escape if matches!(kind, KeyEventKind::Press) => AddressBarEdit::Cancel,
-        KeyCode::Backspace | KeyCode::Delete => {
-            if buffer.pop().is_some() {
-                AddressBarEdit::Redraw
-            } else {
-                AddressBarEdit::None
-            }
-        }
-        KeyCode::Character(character) => {
-            buffer.push(*character);
-            AddressBarEdit::Redraw
-        }
-        _ => AddressBarEdit::None,
-    }
-}
-
-fn visible_address_suffix(buffer: &str, columns: u16) -> &str {
-    let available = usize::from(columns).saturating_sub(ADDRESS_BAR_PREFIX.width());
-    let mut width = 0usize;
-    let mut start = buffer.len();
-    for (index, character) in buffer.char_indices().rev() {
-        let character_width = character.width().unwrap_or(0);
-        if width.saturating_add(character_width) > available {
-            break;
-        }
-        width = width.saturating_add(character_width);
-        start = index;
-    }
-    &buffer[start..]
-}
-
-fn visible_text_prefix(text: &str, columns: u16) -> &str {
-    let available = usize::from(columns);
-    let mut width = 0usize;
-    let mut end = 0usize;
-    for (index, character) in text.char_indices() {
-        let character_width = character.width().unwrap_or(0);
-        if width.saturating_add(character_width) > available {
-            break;
-        }
-        width = width.saturating_add(character_width);
-        end = index.saturating_add(character.len_utf8());
-    }
-    &text[..end]
-}
-
-fn draw_address_bar<W>(
-    writer: &mut W,
-    rows: u16,
-    columns: u16,
-    buffer: &str,
-) -> Result<(), ExternalInteractiveError>
-where
-    W: Write + ?Sized,
-{
-    let output = format!(
-        "\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[1m{ADDRESS_BAR_PREFIX}\x1b[0m{}",
-        visible_address_suffix(buffer, columns)
-    );
-    writer.write_all(output.as_bytes())?;
-    writer.flush()?;
-    Ok(())
-}
-
-fn draw_status_bar<W>(
-    writer: &mut W,
-    rows: u16,
-    columns: u16,
-) -> Result<(), ExternalInteractiveError>
-where
-    W: Write + ?Sized,
-{
-    let output = format!(
-        "\x1b[{rows};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",
-        visible_text_prefix(STATUS_BAR_TEXT, columns)
-    );
-    writer.write_all(output.as_bytes())?;
-    writer.flush()?;
-    Ok(())
-}
-
-fn draw_terminal_controls<W>(
-    writer: &mut W,
-    state: &ExternalInteractiveState,
-) -> Result<(), ExternalInteractiveError>
-where
-    W: Write + ?Sized,
-{
-    if state.address_bar_active {
-        draw_address_bar(writer, state.rows, state.columns, &state.address_bar_buffer)
-    } else {
-        draw_status_bar(writer, state.rows, state.columns)
-    }
-}
-
-fn invalidate_address_bar_overlay(
-    state: &mut ExternalInteractiveState,
-    cancellation: &Cancellation,
-    clock: &SystemClock,
-) -> Result<(), ExternalInteractiveError> {
-    let control = TerminalTransactionControl::new(cancellation, clock, None);
-    state.frame.reset_controlled(&control)?;
-    Ok(())
-}
-
-/// Handles address-bar input locally and reports whether Chrome needs another frame capture.
-async fn handle_address_input(
-    running: &mut Option<RunningExternalEngine>,
-    state: &mut ExternalInteractiveState,
-    input: &InputEvent,
-    cancellation: &Cancellation,
-    clock: &SystemClock,
-) -> Result<AddressInputDisposition, ExternalInteractiveError> {
-    match input {
-        // Press 'g' to enter address bar mode (only when not already active)
-        InputEvent::Key {
-            code,
-            kind: KeyEventKind::Press,
-            ..
-        } if !state.address_bar_active => {
-            if matches!(code, KeyCode::Character('g')) {
-                state.address_bar_active = true;
-                state.address_bar_buffer.clear();
-                return Ok(AddressInputDisposition::Handled);
-            }
-            let zoom = match code {
-                KeyCode::Character('+') => Some(ZoomDirection::In),
-                KeyCode::Character('-') => Some(ZoomDirection::Out),
-                _ => None,
-            };
-            if let Some(direction) = zoom {
-                return if apply_zoom(running, state, direction, cancellation, clock).await? {
-                    Ok(AddressInputDisposition::HandledAndRender)
-                } else {
-                    Ok(AddressInputDisposition::Handled)
-                };
-            }
-            // Press 'l' to reload current page
-            if matches!(code, KeyCode::Character('l')) {
-                if let Some(running) = running {
-                    let session_id = running.target_session_id.clone();
-                    let mut target = running.cdp.session(session_id)?;
-                    target.reload().await?;
-                }
-                return Ok(AddressInputDisposition::HandledAndRender);
-            }
-            Ok(AddressInputDisposition::Forward)
-        }
-        // Handle input when in address bar mode
-        InputEvent::Key { code, kind, .. } if state.address_bar_active => {
-            match edit_address_bar(&mut state.address_bar_buffer, code, *kind) {
-                AddressBarEdit::Submit => {
-                    state.address_bar_active = false;
-                    invalidate_address_bar_overlay(state, cancellation, clock)?;
-                    let url = std::mem::take(&mut state.address_bar_buffer);
-                    if !url.is_empty() {
-                        let url = if url.starts_with("http://")
-                            || url.starts_with("https://")
-                            || url.starts_with("about:")
-                        {
-                            url
-                        } else if url.contains('.') && !url.contains(' ') {
-                            format!("https://{}", url)
-                        } else {
-                            format!("https://www.google.com/search?q={}", url.replace(' ', "+"))
-                        };
-                        if let Some(running) = running.as_mut() {
-                            navigate_to_url(running, &url).await?;
-                            state.target = Url::parse(&url)?;
-                        }
-                    }
-                    Ok(AddressInputDisposition::HandledAndRender)
-                }
-                AddressBarEdit::Cancel => {
-                    state.address_bar_active = false;
-                    state.address_bar_buffer.clear();
-                    invalidate_address_bar_overlay(state, cancellation, clock)?;
-                    Ok(AddressInputDisposition::HandledAndRender)
-                }
-                AddressBarEdit::None | AddressBarEdit::Redraw => {
-                    Ok(AddressInputDisposition::Handled)
-                }
-            }
-        }
-        _ => Ok(AddressInputDisposition::Forward),
-    }
 }
 
 async fn run_loop<S, W>(
@@ -968,157 +805,159 @@ where
     let mut frames_written = 0usize;
     let mut events_processed = 0usize;
     let mut relaunches = 0usize;
-    if cancellation.is_cancelled() {
-        return Ok(report(
-            ExternalInteractiveExitReason::Cancelled,
-            events_processed,
-            frames_written,
-            relaunches,
-        ));
-    }
-    if render_current_frame_with_controls(running, state, writer, cancellation, &clock).await? {
-        increment(&mut frames_written)?;
-    }
-
     let mut crash_poll = tokio::time::interval(limits.crash_poll_interval);
     crash_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = cancellation.cancelled() => {
-                return Ok(report(
-                    ExternalInteractiveExitReason::Cancelled,
-                    events_processed,
-                    frames_written,
-                    relaunches,
-                ));
+    let mut refresh = Refresh::new();
+    let mut paint = true;
+    let mut last_controls = Vec::new();
+    let reason = loop {
+        if cancellation.is_cancelled() {
+            break ExternalInteractiveExitReason::Cancelled;
+        }
+        if paint {
+            let changed = render_view(
+                running,
+                state,
+                writer,
+                cancellation,
+                &clock,
+                &mut last_controls,
+            )
+            .await?;
+            if changed {
+                increment(&mut frames_written)?;
             }
-            _ = crash_poll.tick() => {
-                let recovered = recover_if_browser_exited(
-                    running,
-                    state,
-                    limits,
-                    cancellation,
-                    &clock,
-                    &mut relaunches,
-                )
-                .await?;
-                if recovered
-                    && render_current_frame_with_controls(
-                        running,
-                        state,
-                        writer,
-                        cancellation,
-                        &clock,
-                    )
-                    .await?
-                {
-                    increment(&mut frames_written)?;
-                }
-            }
+            refresh.painted(changed);
+            paint = false;
+        }
+        let event = tokio::select! {
+            _ = cancellation.cancelled() => break ExternalInteractiveExitReason::Cancelled,
+            _ = crash_poll.tick() => None,
+            _ = tokio::time::sleep_until(refresh.deadline), if matches!(state.controls.view, View::Page) && state.controls.address.is_none() => {
+                paint = true;
+                None
+            },
             event = events.next() => {
-                let Some(event) = event else {
-                    return Ok(report(
-                        ExternalInteractiveExitReason::EndOfInput,
-                        events_processed,
-                        frames_written,
-                        relaunches,
-                    ));
-                };
+                let Some(event) = event else {break ExternalInteractiveExitReason::EndOfInput;};
                 if events_processed >= limits.max_events {
                     return Err(ExternalInteractiveError::EventLimit);
                 }
                 increment(&mut events_processed)?;
-                let event = event?;
-                let recovered = recover_if_browser_exited(
-                    running,
-                    state,
-                    limits,
-                    cancellation,
-                    &clock,
-                    &mut relaunches,
-                )
-                .await?;
-                if recovered
-                    && render_current_frame_with_controls(
-                        running,
-                        state,
-                        writer,
-                        cancellation,
-                        &clock,
-                    )
-                    .await?
-                {
-                    increment(&mut frames_written)?;
-                }
-                match event {
-                    InteractiveEvent::Quit => {
-                        return Ok(report(
-                            ExternalInteractiveExitReason::Quit,
-                            events_processed,
-                            frames_written,
-                            relaunches,
-                        ));
-                    }
-                    InteractiveEvent::Input(ShellInputEvent::Terminal(input)) => {
-                        let disposition =
-                            handle_address_input(running, state, &input, cancellation, &clock)
-                                .await?;
-                        let render = match disposition {
-                            AddressInputDisposition::Forward => {
-                                dispatch_terminal_input(running, state, &input, cancellation).await?;
-                                true
-                            }
-                            AddressInputDisposition::Handled => false,
-                            AddressInputDisposition::HandledAndRender => true,
-                        };
-                        if render {
-                            if render_current_frame_with_controls(
-                                running,
-                                state,
-                                writer,
-                                cancellation,
-                                &clock,
-                            )
-                            .await?
-                            {
-                                increment(&mut frames_written)?;
-                            }
-                        } else {
-                            draw_terminal_controls(writer, state)?;
+                Some(event?)
+            }
+        };
+        if recover_if_browser_exited(
+            running,
+            state,
+            limits,
+            cancellation,
+            &clock,
+            &mut relaunches,
+        )
+        .await?
+        {
+            paint = true;
+        }
+        match event {
+            None => continue,
+            Some(InteractiveEvent::Quit) => break ExternalInteractiveExitReason::Quit,
+            Some(InteractiveEvent::Input(ShellInputEvent::Terminal(input))) => {
+                match handle_input(running, state, &input, cancellation, &clock).await? {
+                    Action::Ignore => {}
+                    Action::Controls => {
+                        let mut out = Vec::new();
+                        state.draw_controls(&mut out)?;
+                        if last_controls != out {
+                            publish(writer, &out, state.frame.max_ansi_bytes)?;
+                            last_controls = out;
                         }
                     }
-                    InteractiveEvent::Input(ShellInputEvent::Ime(_)) => {
-                        return Err(ExternalInteractiveError::UnsupportedEvent {
-                            event: ExternalInteractiveUnsupportedEvent::ImeComposition,
-                        });
+                    Action::Render => {
+                        // A history change can first paint the old page. Check again
+                        // promptly instead of inheriting the static page's idle delay.
+                        refresh.delay = Refresh::ACTIVE / 2;
+                        paint = true;
                     }
-                    InteractiveEvent::Resize { columns, rows } => {
-                        apply_resize(running, state, columns, rows, cancellation, &clock).await?;
-                        if render_current_frame_with_controls(
-                            running,
-                            state,
-                            writer,
-                            cancellation,
-                            &clock,
-                        )
-                        .await?
-                        {
-                            increment(&mut frames_written)?;
-                        }
-                    }
-                    InteractiveEvent::Unsupported(feature) => {
-                        return Err(ExternalInteractiveError::UnsupportedEvent {
-                            event: ExternalInteractiveUnsupportedEvent::InteractiveFeature(feature),
-                        });
+                    Action::Forward => {
+                        dispatch_terminal_input(running, state, &input, cancellation).await?;
+                        let release = matches!(
+                            input,
+                            InputEvent::Key {
+                                kind: KeyEventKind::Release,
+                                ..
+                            }
+                        );
+                        paint |= refresh.after_input(release);
                     }
                 }
             }
+            Some(InteractiveEvent::Input(ShellInputEvent::Ime(_))) => {
+                return Err(ExternalInteractiveError::UnsupportedEvent {
+                    event: ExternalInteractiveUnsupportedEvent::ImeComposition,
+                });
+            }
+            Some(InteractiveEvent::Resize { columns, rows }) => {
+                apply_resize(running, state, columns, rows, cancellation, &clock).await?;
+                paint = true;
+            }
+            Some(InteractiveEvent::Unsupported(feature)) => {
+                return Err(ExternalInteractiveError::UnsupportedEvent {
+                    event: ExternalInteractiveUnsupportedEvent::InteractiveFeature(feature),
+                });
+            }
         }
+    };
+    Ok(report(reason, events_processed, frames_written, relaunches))
+}
+
+// A click, wheel event or a delayed script can paint after the CDP response.
+// Bound repeated captures, back off on static pages, and pause for local panels.
+struct Refresh {
+    deadline: Instant,
+    delay: Duration,
+    last_input_paint: Option<Instant>,
+}
+
+impl Refresh {
+    const ACTIVE: Duration = Duration::from_millis(80);
+    const IDLE: Duration = Duration::from_secs(1);
+    const BURST: Duration = Duration::from_millis(40);
+
+    fn new() -> Self {
+        Self {
+            deadline: Instant::now(),
+            delay: Self::ACTIVE,
+            last_input_paint: None,
+        }
+    }
+
+    fn painted(&mut self, changed: bool) {
+        self.delay = if changed {
+            Self::ACTIVE
+        } else {
+            (self.delay * 2).min(Self::IDLE)
+        };
+        self.deadline = Instant::now() + self.delay;
+    }
+
+    fn after_input(&mut self, release: bool) -> bool {
+        let now = Instant::now();
+        self.delay = Self::ACTIVE;
+        self.deadline = self.deadline.min(now + Self::BURST);
+        if release
+            || self
+                .last_input_paint
+                .is_some_and(|last| now.duration_since(last) < Self::BURST)
+        {
+            return false;
+        }
+        self.last_input_paint = Some(now);
+        true
     }
 }
 
 async fn open_running_engine(
-    state: &ExternalInteractiveState,
+    state: &mut ExternalInteractiveState,
     limits: &ExternalInteractiveLimits,
     cancellation: &Cancellation,
 ) -> Result<RunningExternalEngine, ExternalInteractiveError> {
@@ -1150,7 +989,7 @@ async fn open_running_engine(
 
 async fn configure_target(
     cdp: &mut CdpSession,
-    state: &ExternalInteractiveState,
+    state: &mut ExternalInteractiveState,
 ) -> Result<String, ExternalInteractiveError> {
     let mut target = cdp.attach_first_page().await?;
     target.page_enable().await?;
@@ -1162,10 +1001,18 @@ async fn configure_target(
         )
         .await?;
     let navigation = target.navigate(state.target.as_str()).await?;
-    if let Some(message) = navigation.error_text {
-        return Err(ExternalInteractiveError::NavigationFailed { message });
+    if navigation
+        .error_text
+        .as_deref()
+        .is_some_and(|message| !message.is_empty())
+    {
+        state.controls.notice = Some("Could not load page");
+    } else if navigation.loader_id.is_some() {
+        match target.wait_for_load().await {
+            Ok(_) | Err(CdpError::Timeout) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    target.wait_for_load().await?;
     Ok(target.session_id().to_owned())
 }
 
@@ -1263,8 +1110,53 @@ where
     let session_id = running.target_session_id.clone();
     let screenshot = {
         let mut target = running.cdp.session(session_id)?;
-        target.capture_screenshot().await?
+        // A new document can briefly detach the old compositor after a click or
+        // history traversal. Retry only this read, never the navigation or input.
+        let mut backoff = [20, 50, 100, 200].into_iter();
+        loop {
+            match target.capture_screenshot().await {
+                Ok(frame) => break frame,
+                Err(CdpError::Protocol(error))
+                    if error.code == -32000
+                        && matches!(
+                            error.message.as_str(),
+                            "Not attached to an active page"
+                                | "Unable to capture screenshot"
+                                | "Cannot take screenshot with 0 width."
+                                | "Cannot take screenshot with 0 height."
+                        ) =>
+                {
+                    let Some(delay) = backoff.next() else {
+                        return Err(CdpError::Protocol(error).into());
+                    };
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Err(ExternalInteractiveError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     };
+    // Consume the events accumulated during navigation and capture. Page URLs
+    // come from the top-level frame, never from embedded frames or page text.
+    while let Some(event) = running.cdp.next_event() {
+        if event.session_id.as_ref() != Some(&running.target_session_id) {
+            continue;
+        }
+        if event.method == "Page.frameNavigated"
+            && let Some(frame) = event.params.get("frame")
+            && frame.get("parentId").is_none()
+            && let Some(raw) = frame["url"].as_str()
+            && raw.len() <= tg_url::MAX_ADDRESS_BYTES
+            && let Ok(url) = Url::parse(raw)
+            && matches!(url.scheme(), "http" | "https" | "about" | "file" | "data")
+            && url.username().is_empty()
+            && url.password().is_none()
+        {
+            state.target = url;
+        }
+    }
     let control = TerminalTransactionControl::new(cancellation, clock, None);
     let frame = state
         .frame
@@ -1276,25 +1168,50 @@ where
     Ok(!frame.is_identical())
 }
 
-async fn render_current_frame_with_controls<W>(
+fn publish(
+    writer: &mut (impl Write + ?Sized),
+    out: &[u8],
+    maximum: usize,
+) -> Result<(), ExternalInteractiveError> {
+    if out.len() > maximum {
+        return Err(ExternalInteractiveError::OutputLimit {
+            actual: out.len(),
+            maximum,
+        });
+    }
+    writer.write_all(out)?;
+    writer.flush()?;
+    Ok(())
+}
+
+async fn render_view(
     running: &mut Option<RunningExternalEngine>,
     state: &mut ExternalInteractiveState,
-    writer: &mut W,
+    writer: &mut (impl Write + ?Sized),
     cancellation: &Cancellation,
     clock: &SystemClock,
-) -> Result<bool, ExternalInteractiveError>
-where
-    W: Write + ?Sized,
-{
+    last_controls: &mut Vec<u8>,
+) -> Result<bool, ExternalInteractiveError> {
     let mut output = Vec::new();
-    let changed = render_current_frame(running, state, &mut output, cancellation, clock).await?;
-    if !changed {
+    match &state.controls.view {
+        View::Page => {
+            render_current_frame(running, state, &mut output, cancellation, clock).await?;
+        }
+        View::Reader(reader) => reader.draw(&mut output)?,
+        View::Links(links) => {
+            links.draw(&mut output, state.columns, state.rows.saturating_sub(1))?
+        }
+        View::Help => controls::draw_help(&mut output, state.columns, state.rows)?,
+    }
+    let mut controls = Vec::new();
+    state.draw_controls(&mut controls)?;
+    if output.is_empty() && controls == *last_controls {
         return Ok(false);
     }
-    draw_terminal_controls(&mut output, state)?;
-    writer.write_all(&output)?;
-    writer.flush()?;
-    Ok(changed)
+    output.extend_from_slice(&controls);
+    *last_controls = controls;
+    publish(writer, &output, state.frame.max_ansi_bytes)?;
+    Ok(true)
 }
 
 async fn recover_if_browser_exited(
@@ -1483,7 +1400,7 @@ fn input_adapter(
 ) -> Result<ExternalInputAdapter, ExternalInteractiveError> {
     let geometry = ExternalInputGeometry::new(
         columns,
-        rows,
+        page_rows(rows),
         f64::from(viewport.width()),
         f64::from(viewport.height()),
     )?;
@@ -1602,12 +1519,10 @@ mod tests {
 
     use tg_browser::ExternalEngineViewport;
     use tg_network::{CdpError, CdpProtocolError};
-    use tg_terminal::{KeyCode, KeyEventKind};
 
     use super::{
-        AddressBarEdit, LayoutDensity, STATUS_BAR_TEXT, draw_address_bar, draw_status_bar,
-        edit_address_bar, infer_layout_density, is_expected_post_exit_cdp_close_error,
-        layout_dimension, visible_address_suffix,
+        LayoutDensity, infer_layout_density, is_expected_post_exit_cdp_close_error,
+        layout_dimension,
     };
 
     #[test]
@@ -1628,56 +1543,6 @@ mod tests {
         assert_eq!(
             infer_layout_density(viewport, 251, 75, 1, 2),
             Some(LayoutDensity::Balanced)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn address_bar_editing_redraws_backspace_delete_and_unicode_safely() {
-        let mut buffer = "https://example.com한".to_owned();
-        assert_eq!(
-            edit_address_bar(&mut buffer, &KeyCode::Backspace, KeyEventKind::Press),
-            AddressBarEdit::Redraw
-        );
-        assert_eq!(buffer, "https://example.com");
-        assert_eq!(
-            edit_address_bar(&mut buffer, &KeyCode::Delete, KeyEventKind::Repeat),
-            AddressBarEdit::Redraw
-        );
-        assert_eq!(buffer, "https://example.co");
-        let released =
-            edit_address_bar(&mut buffer, &KeyCode::Character('x'), KeyEventKind::Release);
-        assert_eq!(released, AddressBarEdit::None);
-        assert_eq!(buffer, "https://example.co");
-        let repeated =
-            edit_address_bar(&mut buffer, &KeyCode::Character('m'), KeyEventKind::Repeat);
-        assert_eq!(repeated, AddressBarEdit::Redraw);
-        assert_eq!(buffer, "https://example.com");
-        assert_eq!(
-            edit_address_bar(&mut buffer, &KeyCode::Enter, KeyEventKind::Press),
-            AddressBarEdit::Submit
-        );
-        assert_eq!(
-            edit_address_bar(&mut buffer, &KeyCode::Escape, KeyEventKind::Press),
-            AddressBarEdit::Cancel
-        );
-    }
-
-    #[test]
-    fn address_bar_redraw_is_single_line_and_keeps_the_visible_suffix() -> Result<(), Box<dyn Error>>
-    {
-        assert_eq!(visible_address_suffix("ab한글", 15), "한글");
-        let mut output = Vec::new();
-        draw_address_bar(&mut output, 24, 18, "https://example.com")?;
-        assert_eq!(
-            String::from_utf8(output)?,
-            "\x1b[24;1H\x1b[0m\x1b[2K\x1b[1mURL (Esc)> \x1b[0mple.com"
-        );
-        let mut status = Vec::new();
-        draw_status_bar(&mut status, 24, 120)?;
-        assert_eq!(
-            String::from_utf8(status)?,
-            format!("\x1b[24;1H\x1b[0m\x1b[2K\x1b[7m{STATUS_BAR_TEXT}\x1b[0m")
         );
         Ok(())
     }

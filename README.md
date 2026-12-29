@@ -16,6 +16,19 @@ that is removed when the session ends.
 
 _TermGlide 1.0 running in Terminal.app with the quadrant renderer and an isolated Chrome session._
 
+## Try the development build
+
+Build from this branch to use the reader, link picker and plain-text output. These features
+are newer than the published 1.0.0 binaries.
+
+```console
+cargo build --locked --release -p termglide
+./target/release/termglide --reader https://example.com
+```
+
+Press `Esc` to see the graphical page. Press `f`, type part of a link label or host, then
+press `Enter` to follow the selected link. Press `[` to go back.
+
 ## Included in 1.0
 
 - Interactive browsing with keyboard, mouse, scrolling, reload, zoom, and an address bar.
@@ -54,18 +67,46 @@ cargo build --locked --release -p termglide
 ./target/release/termglide "terminal browser projects"
 ```
 
-Interactive controls are shown in the status bar:
+## Browse from the keyboard
 
-- `g`: open the address bar
-- `+` / `-`: zoom in or out
-- `l`: reload
-- `Tab` / `Enter`: move focus and activate
-- arrow keys / `Page Up` / `Page Down`: scroll
-- `Ctrl-C`: quit
+Run `termglide` without a URL to open the address bar on the default start screen.
+Type a URL, a local address such as `localhost:3000`, or a search phrase. The address bar and
+CLI use the same search provider. Use arrows, Home, End, Delete and Backspace to edit text.
+`Ctrl-U` clears the line. Pasting never submits an address automatically.
 
-Automation examples:
+| Action | Keys |
+| --- | --- |
+| Open the address bar | `g` or `Ctrl-L` |
+| Open a readable snapshot | `r` or `F2` |
+| Search the snapshot | `/`, type a query, then `Enter`. Use `n` and `N` to cycle through hits |
+| Browse links | `f` or `F3`, type to filter, then arrows and `Enter` |
+| Back and forward | `[` and `]`, or `Alt-Left` and `Alt-Right` |
+| Zoom with the default viewport | `+` and `-` |
+| Reload the page | `l` or `Ctrl-R` |
+| Move focus and activate | `Tab`, `Shift-Tab` and `Enter` |
+| Scroll | Arrows, Page Up, Page Down or the mouse wheel |
+| Show help or close a panel | `?` or `F1` for help, `Esc` to close |
+| Quit | `Ctrl-C` |
+
+When an editable field has focus, printable shortcuts go to the page. Use the function keys
+or `Ctrl-L` in a form. The last terminal row is reserved for local controls.
+
+The reader wraps the main document’s rendered text to the terminal width. On a page with
+one substantial article, it tries to start at that article. Press \`Home\` to see earlier
+content, including menus. The reader keeps a snapshot
+of up to 128 KiB. Close and reopen the reader to refresh it after a page update. The link
+picker examines the first 2,000 document links and lists up to 200 visible HTTP(S) destinations.
+Opening a link navigates the current tab to its URL. For buttons and script-driven controls,
+use the graphical page. In automatic mode, 256-color and truecolor terminals prefer quadrants.
+Use `--renderer halfblock` or `--renderer cells` if your font lacks the block glyphs.
+
+## Automation
+
+When piped, `termglide --reader URL` writes the same plain text as `dump --format text`.
+A text dump over the output limit fails before writing any partial text.
 
 ```console
+termglide dump --format text https://example.com
 termglide inspect https://example.com
 termglide dump --format dom https://example.com
 termglide dump --format accessibility https://example.com

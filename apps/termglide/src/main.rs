@@ -13,7 +13,7 @@ use tg_config::{Config, ConfigError};
 use tg_core::{Cancellation, ErrorKind, ResourceLimits};
 use tg_platform::{PlatformError, default_config_path, install_panic_restore_hook};
 use tg_terminal::{Backend, ColorLevel, TerminalCapabilities};
-use tg_url::{AddressInput, BrowserUrl, SearchEngine, UrlError, classify_address};
+use tg_url::{BrowserUrl, UrlError, resolve_address};
 use thiserror::Error;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -27,56 +27,84 @@ use tracing_subscriber::util::SubscriberInitExt;
     long_about = None
 )]
 struct Cli {
+    /// Path to Chrome or Chromium
     #[arg(global = true, long)]
     browser_executable: Option<PathBuf>,
+    /// Terminal graphics mode
     #[arg(global = true, long, value_enum, default_value = "auto")]
     renderer: RendererChoice,
+    /// Terminal color depth
     #[arg(global = true, long, value_enum, default_value = "auto")]
     color: ColorChoice,
+    /// Browser viewport in pixels (WIDTHxHEIGHT)
     #[arg(global = true, long)]
     viewport: Option<ViewportArgument>,
+    /// Browser device scale factor
     #[arg(global = true, long)]
     scale: Option<f32>,
+    /// Path to a TOML configuration file
     #[arg(global = true, long)]
     config: Option<PathBuf>,
+    /// Proxy server URL
     #[arg(global = true, long)]
     proxy: Option<String>,
+    /// Comma-separated hosts that bypass the proxy
     #[arg(global = true, long, value_delimiter = ',')]
     no_proxy: Vec<String>,
+    /// Override the browser user agent
     #[arg(global = true, long)]
     user_agent: Option<String>,
+    /// Skip loading images
     #[arg(global = true, long)]
     disable_images: bool,
+    /// Disable page scripts
     #[arg(global = true, long)]
     disable_javascript: bool,
+    /// Limit output size in bytes (e.g. 512KiB or 2MiB)
     #[arg(global = true, long)]
     data_limit: Option<ByteSize>,
+    /// Write diagnostic logs to a file
     #[arg(global = true, long)]
     trace: Option<PathBuf>,
+    /// Minimum severity for diagnostic logs
     #[arg(global = true, long, value_enum, default_value = "warn")]
     log_level: LogLevel,
     #[command(subcommand)]
     command: Option<Command>,
+    /// Open a URL or search for a phrase
     url_or_query: Option<String>,
+    /// Start in the text reader, or emit plain text when piped
+    #[arg(long)]
+    reader: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Show the target URL and browser metadata as JSON
     Inspect {
+        /// URL or search phrase
         url_or_query: String,
     },
+    /// Save a rendered terminal view to a file
     Snapshot {
+        /// Snapshot format
         #[arg(long, value_enum, default_value = "cells")]
         format: SnapshotFormat,
+        /// Destination file
         #[arg(long)]
         output: PathBuf,
+        /// URL or search phrase
         url_or_query: String,
     },
+    /// Print page content to standard output
     Dump {
+        /// Output format
         #[arg(long, value_enum, default_value = "dom")]
         format: DumpFormat,
+        /// URL or search phrase
         url_or_query: String,
     },
+    /// Check browser availability and terminal settings
     Doctor,
 }
 
@@ -135,14 +163,21 @@ impl fmt::Display for LogLevel {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum SnapshotFormat {
+    /// Plain text of the terminal cells
     Cells,
+    /// Terminal graphics with ANSI styling
     Ansi,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum DumpFormat {
+    /// HTML after the page loads
     Dom,
+    /// Visible page text without markup
+    Text,
+    /// Plain text of the terminal cells
     Cells,
+    /// Accessibility tree as JSON
     Accessibility,
 }
 
@@ -248,7 +283,8 @@ impl AppError {
                 | external::ExternalError::InvalidDeviceScale
                 | external::ExternalError::InvalidTerminalGeometry
                 | external::ExternalError::InvalidRenderLimits
-                | external::ExternalError::DomOutputLimit { .. },
+                | external::ExternalError::DomOutputLimit { .. }
+                | external::ExternalError::TextOutputLimit { .. },
             ) => 2,
             Self::External(_) => ErrorKind::Internal.automation_exit_code(),
             Self::ExternalInteractive(
@@ -328,10 +364,14 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
     if is_interactive_request(cli) {
         let target = command_target(cli, &runtime.config)?;
         let request = external_request(cli, runtime, &target);
-        external_interactive::run_external_interactive_terminal(
+        external_interactive::run_terminal_with_options(
             request,
             &Cancellation::new(),
             external_interactive::ExternalInteractiveLimits::default(),
+            external_interactive::InteractiveOptions {
+                search_template: runtime.config.browser.default_search.clone(),
+                reader: cli.reader,
+            },
         )
         .await?;
         return Ok(());
@@ -422,7 +462,7 @@ fn select_renderer(
     capabilities: &TerminalCapabilities,
     environment: &HashMap<String, String>,
 ) -> Backend {
-    if should_prefer_apple_terminal_quadrant(requested, capabilities, environment) {
+    if should_prefer_quadrant(requested, capabilities, environment) {
         return Backend::Quadrant;
     }
     if !matches!(requested, Backend::Auto) {
@@ -437,16 +477,19 @@ fn select_renderer(
     }
 }
 
-fn should_prefer_apple_terminal_quadrant(
+fn should_prefer_quadrant(
     requested: Backend,
     capabilities: &TerminalCapabilities,
     environment: &HashMap<String, String>,
 ) -> bool {
     matches!(requested, Backend::Auto)
         && capabilities.supports_backend(Backend::Quadrant)
-        && environment
+        && (matches!(
+            capabilities.color,
+            ColorLevel::TrueColor | ColorLevel::Ansi256
+        ) || environment
             .get("TERM_PROGRAM")
-            .is_some_and(|program| program.eq_ignore_ascii_case("Apple_Terminal"))
+            .is_some_and(|program| program.eq_ignore_ascii_case("Apple_Terminal")))
 }
 
 fn parse_backend(value: &str) -> Result<Backend, AppError> {
@@ -473,12 +516,7 @@ fn command_target(cli: &Cli, config: &Config) -> Result<BrowserUrl, AppError> {
             .as_deref()
             .unwrap_or(config.browser.homepage.as_str()),
     };
-    match classify_address(input)? {
-        AddressInput::Url(url) => Ok(*url),
-        AddressInput::SearchQuery(query) => {
-            Ok(SearchEngine::new(config.browser.default_search.clone())?.resolve(&query)?)
-        }
-    }
+    Ok(resolve_address(input, &config.browser.default_search)?)
 }
 
 fn external_request(
@@ -575,9 +613,14 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             ..
         }) => external::ExternalOutputKind::DumpDom,
         Some(Command::Dump {
+            format: DumpFormat::Text,
+            ..
+        }) => external::ExternalOutputKind::DumpText,
+        Some(Command::Dump {
             format: DumpFormat::Accessibility,
             ..
         }) => external::ExternalOutputKind::DumpAccessibility,
+        None if cli.reader => external::ExternalOutputKind::DumpText,
         Some(Command::Doctor) | None => external::ExternalOutputKind::RenderOnce,
     }
 }
@@ -586,6 +629,13 @@ fn dispatch_external_output(
     cli: &Cli,
     page: &external::ExternalRenderedPage,
 ) -> Result<(), AppError> {
+    let write_text = || {
+        let text = page
+            .text
+            .as_deref()
+            .ok_or(external::ExternalError::MissingText)?;
+        write_stdout(text.as_bytes())
+    };
     match &cli.command {
         Some(Command::Inspect { .. }) => {
             #[derive(Serialize)]
@@ -610,6 +660,7 @@ fn dispatch_external_output(
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
             DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
+            DumpFormat::Text => write_text(),
             DumpFormat::Accessibility => {
                 let tree = page
                     .accessibility
@@ -619,6 +670,7 @@ fn dispatch_external_output(
             }
         },
         Some(Command::Doctor) => Ok(()),
+        None if cli.reader => write_text(),
         None => write_stdout(page.ansi()?),
     }
 }
@@ -788,7 +840,7 @@ mod tests {
     use super::{
         AppError, ByteSize, Cli, Command, ViewportArgument, external_chrome_doctor_report,
         external_default_viewport, external_output_kind, should_enter_interactive,
-        should_prefer_apple_terminal_quadrant,
+        should_prefer_quadrant,
     };
 
     #[test]
@@ -825,18 +877,24 @@ mod tests {
     }
 
     #[test]
-    fn apple_terminal_auto_prefers_filled_quadrants() {
+    fn color_terminals_prefer_filled_quadrants_and_respect_explicit_selection() {
+        let xterm = HashMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]);
+        assert!(should_prefer_quadrant(
+            Backend::Auto,
+            &TerminalCapabilities::from_environment(&xterm),
+            &xterm
+        ));
         let environment = HashMap::from([
             ("TERM".to_owned(), "xterm-256color".to_owned()),
             ("TERM_PROGRAM".to_owned(), "Apple_Terminal".to_owned()),
         ]);
         let capabilities = TerminalCapabilities::from_environment(&environment);
-        assert!(should_prefer_apple_terminal_quadrant(
+        assert!(should_prefer_quadrant(
             Backend::Auto,
             &capabilities,
             &environment,
         ));
-        assert!(!should_prefer_apple_terminal_quadrant(
+        assert!(!should_prefer_quadrant(
             Backend::Halfblock,
             &capabilities,
             &environment,
