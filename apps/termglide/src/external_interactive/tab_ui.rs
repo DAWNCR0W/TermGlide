@@ -16,6 +16,7 @@ pub(super) enum Command {
     Next,
     Previous,
     Reopen,
+    Unload,
     Address,
     Reader,
     Links,
@@ -204,9 +205,25 @@ pub(super) struct Palette {
     visible: Vec<usize>,
     selected: usize,
     query: AddressBar,
+    confirm_unload: bool,
+}
+
+const WARNING: &[&str] = &[
+    "Unload inactive tabs?",
+    "Unsaved work and page history will be lost.",
+    "Only URLs remain until you select a tab.",
+    "Y  Unload     Esc  Cancel",
+];
+
+pub(super) fn can_show_warning(cols: u16, rows: u16) -> bool {
+    usize::from(rows) >= WARNING.len() && WARNING.iter().all(|line| line.len() <= usize::from(cols))
 }
 
 impl Palette {
+    pub(super) fn confirming(&self) -> bool {
+        self.confirm_unload
+    }
+
     pub(super) fn new(titles: &[String], active: usize, can_reopen: bool) -> Self {
         use Command::*;
         let mut items = Vec::new();
@@ -230,6 +247,12 @@ impl Palette {
             (Next, "Next tab", "Ctrl+N", "다음 탭"),
             (Previous, "Previous tab", "Ctrl+P", "이전 탭"),
             (Reopen, "Reopen closed tab", "Alt+U", "닫은 탭 복원"),
+            (
+                Unload,
+                "Unload inactive tabs",
+                "",
+                "memory free 메모리 비활성 탭 해제",
+            ),
             (Address, "Open address", "Ctrl+L", "주소 검색"),
             (Reader, "Read page", "F2", "읽기 본문"),
             (Links, "Browse links", "F3", "링크"),
@@ -241,7 +264,7 @@ impl Palette {
             (Help, "Show shortcuts", "F1", "도움말 단축키"),
             (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
         ] {
-            if command != Reopen || can_reopen {
+            if (command != Reopen || can_reopen) && (command != Unload || titles.len() > 1) {
                 items.push(Item::new(command, title.into(), hint.into(), keywords));
             }
         }
@@ -250,6 +273,7 @@ impl Palette {
             selected: active.min(titles.len().saturating_sub(1)),
             items,
             query: AddressBar::default(),
+            confirm_unload: false,
         }
     }
 
@@ -275,6 +299,34 @@ impl Palette {
     }
 
     pub(super) fn input(&mut self, input: &InputEvent, rows: u16) -> PaletteAction {
+        if self.confirm_unload {
+            return match input {
+                InputEvent::Key {
+                    code: KeyCode::Escape,
+                    kind: KeyEventKind::Press,
+                    ..
+                } => PaletteAction::Cancel,
+                InputEvent::Key {
+                    code: KeyCode::Character('Y' | 'y'),
+                    modifiers,
+                    kind: KeyEventKind::Press,
+                    ..
+                } if (*modifiers - tg_terminal::Modifiers::SHIFT).is_empty() => {
+                    PaletteAction::Run(Command::Unload)
+                }
+                _ => PaletteAction::Ignore,
+            };
+        }
+        match self.choose(input, rows) {
+            PaletteAction::Run(Command::Unload) => {
+                self.confirm_unload = true;
+                PaletteAction::Redraw
+            }
+            other => other,
+        }
+    }
+
+    fn choose(&mut self, input: &InputEvent, rows: u16) -> PaletteAction {
         let extra = match input {
             InputEvent::Paste(text) => text.len(),
             InputEvent::Key {
@@ -357,6 +409,17 @@ impl Palette {
         let first = self.first(rows);
         for row in 0..rows {
             write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
+            if self.confirm_unload {
+                let lines = if can_show_warning(cols, rows) {
+                    WARNING
+                } else {
+                    &["Resize to show warning", "Esc  Cancel"]
+                };
+                if let Some(line) = lines.get(usize::from(row)) {
+                    write!(out, "{}", fit(line, width))?;
+                }
+                continue;
+            }
             if row == 0 {
                 write!(out, "\x1b[1m{}\x1b[0m", prompt(self.query.text(), width))?;
                 continue;
@@ -466,6 +529,33 @@ mod tests {
             palette.input(&click, 4),
             PaletteAction::Run(Command::Next)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn unloading_requires_a_separate_explicit_keypress() -> io::Result<()> {
+        let mut menu = Palette::new(&["one".into(), "two".into()], 0, false);
+        menu.input(&InputEvent::Paste("메모리".into()), 6);
+        assert!(matches!(
+            menu.input(&key(KeyCode::Enter), 6),
+            PaletteAction::Redraw
+        ));
+        let mut output = Vec::new();
+        menu.draw(&mut output, 64, 6)?;
+        assert!(String::from_utf8_lossy(&output).contains("Unsaved work"));
+        assert!(matches!(
+            menu.input(&key(KeyCode::Enter), 6),
+            PaletteAction::Ignore
+        ));
+        assert!(matches!(
+            menu.input(&InputEvent::Paste("y".into()), 6),
+            PaletteAction::Ignore
+        ));
+        assert!(matches!(
+            menu.input(&key(KeyCode::Character('y')), 6),
+            PaletteAction::Run(Command::Unload)
+        ));
+        assert!(!can_show_warning(30, 3));
         Ok(())
     }
 

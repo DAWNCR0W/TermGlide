@@ -54,6 +54,15 @@ impl Drop for Session {
 
 impl Session {
     fn start(renderer: &str, browser: &std::path::Path) -> Result<Self, Box<dyn Error>> {
+        Self::open(renderer, browser, DOCUMENT, &[])
+    }
+
+    fn open(
+        renderer: &str,
+        browser: &std::path::Path,
+        document: &str,
+        args: &[&str],
+    ) -> Result<Self, Box<dyn Error>> {
         let pair = native_pty_system().openpty(PtySize {
             rows: 18,
             cols: 64,
@@ -65,7 +74,8 @@ impl Session {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_termglide"));
         command.args(["--renderer", renderer, "--browser-executable"]);
         command.arg(browser);
-        let encoded = url::form_urlencoded::byte_serialize(DOCUMENT.as_bytes())
+        command.args(args);
+        let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
         command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
@@ -76,6 +86,7 @@ impl Session {
             std::env::temp_dir().join(format!("termglide-pty-{}", std::process::id())),
         );
         command.env_remove("NO_COLOR");
+        command.env_remove("TERMGLIDE_CELL_SIZE");
         let child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
 
@@ -243,5 +254,50 @@ fn live_terminal_renders_and_repaints_then_restores_the_pty() -> Result<(), Box<
         assert!(tail.contains("\x1b[?25h"));
         assert!(tail.contains("\x1b[?2004l"));
     }
+    Ok(())
+}
+
+#[test]
+fn inactive_tabs_pause_until_selected_and_unload_only_after_confirmation()
+-> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let doc = r#"<!doctype html><body style="font:20px monospace"><p>First page</p><p id=state>Fresh</p>
+        <script>
+            let paused=false;
+            document.addEventListener('freeze',()=>paused=true);
+            document.addEventListener('resume',()=>{if(paused) document.querySelector('#state').textContent='Resumed';});
+        </script>"#;
+    let mut pty = Session::open(
+        "hybrid",
+        &browser,
+        doc,
+        &[
+            "--freeze-background",
+            "--tab",
+            "data:text/html,%3Cp%3ESecond%20page%3C/p%3E",
+        ],
+    )?;
+    pty.until(b"Fresh")?;
+    pty.input.write_all(b"\x0e")?;
+    pty.until(b"Second page")?;
+    pty.input.write_all(b"\x0bunload\r")?;
+    pty.until(b"Unsaved work")?;
+    pty.input.write_all(b"\x1b")?;
+    pty.until(b"Second page")?;
+    pty.input.write_all(b"\x10")?;
+    pty.until(b"Resumed")?;
+    pty.input.write_all(b"\x0e")?;
+    pty.until(b"Second page")?;
+    pty.input.write_all(b"\x0bunload\r")?;
+    pty.until(b"Unsaved work")?;
+    pty.input.write_all(b"y")?;
+    pty.until(b"Inactive pages unloaded")?;
+    pty.input.write_all(b"\x10")?;
+    pty.until(b"Fresh")?;
+    pty.finish()?;
     Ok(())
 }

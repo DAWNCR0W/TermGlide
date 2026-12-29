@@ -645,6 +645,8 @@ pub struct CdpSession {
     next_request_id: u64,
     events: VecDeque<CdpEvent>,
     pending_responses: BTreeMap<u64, Result<CdpReply, CdpProtocolError>>,
+    auto_dismiss_dialogs: bool,
+    dialog_requests: BTreeMap<u64, String>,
 }
 
 impl fmt::Debug for CdpSession {
@@ -675,7 +677,16 @@ impl CdpSession {
             next_request_id: 1,
             events: VecDeque::new(),
             pending_responses: BTreeMap::new(),
+            auto_dismiss_dialogs: false,
+            dialog_requests: BTreeMap::new(),
         })
+    }
+
+    /// Automatically dismiss page dialogs on flattened sessions as they arrive.
+    /// Disabled by default. The opening event remains visible without page-supplied
+    /// text. A dismissal already sent is still correlated after opting out.
+    pub fn set_auto_dismiss_dialogs(&mut self, enabled: bool) {
+        self.auto_dismiss_dialogs = enabled;
     }
 
     #[must_use]
@@ -725,6 +736,7 @@ impl CdpSession {
         self.socket = None;
         self.events.clear();
         self.pending_responses.clear();
+        self.dialog_requests.clear();
         self.socket = Some(open_socket(&self.endpoint, &self.limits).await?);
         Ok(())
     }
@@ -736,6 +748,7 @@ impl CdpSession {
         };
         self.events.clear();
         self.pending_responses.clear();
+        self.dialog_requests.clear();
         let deadline = self.deadline();
         timeout_at(deadline, socket.send(Message::Close(None)))
             .await
@@ -976,6 +989,20 @@ impl CdpSession {
         method: &str,
         params: Value,
     ) -> Result<CdpReply, CdpError> {
+        let deadline = self.deadline();
+        let request_id = self
+            .write_request(session_id, method, params, deadline)
+            .await?;
+        self.wait_for_response(request_id, deadline).await
+    }
+
+    async fn write_request(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<u64, CdpError> {
         validate_method(method, self.limits.max_message_bytes)?;
         if let Some(session_id) = session_id {
             validate_session_id(session_id, self.limits.max_message_bytes)?;
@@ -995,9 +1022,8 @@ impl CdpSession {
         if message.len() > self.limits.max_message_bytes {
             return Err(CdpError::MessageTooLarge);
         }
-        let deadline = self.deadline();
         self.send_text(message, deadline).await?;
-        self.wait_for_response(request_id, deadline).await
+        Ok(request_id)
     }
 
     fn allocate_request_id(&mut self) -> Result<u64, CdpError> {
@@ -1111,7 +1137,46 @@ impl CdpSession {
             let message = self.receive_message(deadline).await?;
             match message {
                 Message::Text(text) => match self.parse_incoming(text.as_str()) {
-                    Ok(incoming) => return Ok(incoming),
+                    Ok(mut incoming) => {
+                        if let Incoming::Event(event) = &mut incoming
+                            && self.auto_dismiss_dialogs
+                            && event.method == "Page.javascriptDialogOpening"
+                            && let Some(session) = event.session_id.as_deref()
+                        {
+                            // A modal dialog may block the very command we are waiting
+                            // for. Send the dismissal on the same deadline, then let
+                            // this receive loop correlate both replies in either order.
+                            self.check_response_capacity()?;
+                            let id = self
+                                .write_request(
+                                    Some(session),
+                                    "Page.handleJavaScriptDialog",
+                                    json!({"accept": false}),
+                                    deadline,
+                                )
+                                .await?;
+                            self.dialog_requests.insert(id, session.to_owned());
+                            event.params = Value::Null;
+                        }
+                        let response = match &incoming {
+                            Incoming::Reply(reply) => Some((reply.id, reply.session_id.as_deref())),
+                            Incoming::Protocol(error) => {
+                                Some((error.request_id, error.session_id.as_deref()))
+                            }
+                            Incoming::Event(_) => None,
+                        };
+                        if let Some((id, session)) = response
+                            && let Some(expected) = self.dialog_requests.remove(&id)
+                        {
+                            if session != Some(expected.as_str())
+                                || matches!(incoming, Incoming::Protocol(_))
+                            {
+                                return Err(CdpError::InvalidResponse("dialog dismissal"));
+                            }
+                            continue;
+                        }
+                        return Ok(incoming);
+                    }
                     Err(error) => {
                         self.invalidate_transport();
                         return Err(error);
@@ -1208,6 +1273,17 @@ impl CdpSession {
         Ok(())
     }
 
+    fn check_response_capacity(&self) -> Result<(), CdpError> {
+        if self.pending_responses.len() + self.dialog_requests.len()
+            >= self.limits.max_pending_responses
+        {
+            return Err(CdpError::PendingResponseLimit {
+                limit: self.limits.max_pending_responses,
+            });
+        }
+        Ok(())
+    }
+
     fn push_response(
         &mut self,
         request_id: u64,
@@ -1216,9 +1292,8 @@ impl CdpSession {
         if request_id >= self.next_request_id {
             return Err(CdpError::MalformedMessage);
         }
-        if self.pending_responses.contains_key(&request_id)
-            || self.pending_responses.len() >= self.limits.max_pending_responses
-        {
+        self.check_response_capacity()?;
+        if self.pending_responses.contains_key(&request_id) {
             return Err(CdpError::PendingResponseLimit {
                 limit: self.limits.max_pending_responses,
             });
@@ -1230,6 +1305,7 @@ impl CdpSession {
     fn invalidate_transport(&mut self) {
         self.socket = None;
         self.pending_responses.clear();
+        self.dialog_requests.clear();
     }
 
     async fn page_enable_for(&mut self, session_id: Option<&str>) -> Result<(), CdpError> {
@@ -2157,6 +2233,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dialog_dismissal_unblocks_command_and_load_without_losing_events() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            let request = receive_json(&mut socket).await?;
+            for kind in ["confirm", "alert"] {
+                let opening = json!({
+                    "method": "Page.javascriptDialogOpening", "sessionId": "page",
+                    "params": {"type": kind, "message": "untrusted page text"}
+                });
+                socket.send(Message::Text(opening.to_string().into())).await?;
+                let dismissal = receive_json(&mut socket).await?;
+                let id = request_id(&dismissal)?;
+                assert!(id > request_id(&request)?);
+                assert_eq!(dismissal["method"], "Page.handleJavaScriptDialog");
+                assert_eq!(dismissal["sessionId"], "page");
+                assert_eq!(dismissal["params"], json!({"accept": false}));
+                let reply = json!({"id": id, "result": {}, "sessionId": "page"});
+                if kind == "confirm" {
+                    let original = json!({"id": request_id(&request)?, "result": {}, "sessionId": "page"});
+                    socket.send(Message::Text(original.to_string().into())).await?;
+                }
+                socket.send(Message::Text(reply.to_string().into())).await?;
+            }
+            let load = json!({"method": "Page.loadEventFired", "sessionId": "page", "params": {"timestamp": 1}});
+            socket.send(Message::Text(load.to_string().into())).await?;
+            Ok(())
+        }).await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        session.set_auto_dismiss_dialogs(true);
+        let mut target = session.session("page")?;
+        target.page_enable().await?;
+        target.wait_for_load().await?;
+        for _ in 0..2 {
+            let event = session.next_event().ok_or("missing opening event")?;
+            assert_eq!(event.method, "Page.javascriptDialogOpening");
+            assert!(event.params.is_null());
+        }
+        assert!(session.pending_responses.is_empty());
+        assert!(session.dialog_requests.is_empty());
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unanswered_dismissals_share_the_pending_response_limit() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            let opening = json!({
+                "method": "Page.javascriptDialogOpening", "sessionId": "page",
+                "params": {"type": "confirm"}
+            });
+            socket
+                .send(Message::Text(opening.to_string().into()))
+                .await?;
+            let _ = receive_json(&mut socket).await?;
+            socket
+                .send(Message::Text(opening.to_string().into()))
+                .await?;
+            Ok(())
+        })
+        .await?;
+        let limits = CdpLimits {
+            max_pending_responses: 1,
+            ..CdpLimits::default()
+        };
+        let mut session = CdpSession::connect(endpoint, limits).await?;
+        session.set_auto_dismiss_dialogs(true);
+        session.receive_event().await?;
+        assert!(matches!(
+            session.receive_event().await,
+            Err(CdpError::PendingResponseLimit { limit: 1 })
+        ));
+        assert_eq!(session.dialog_requests.len(), 1);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dialogs_require_opt_in_and_a_valid_flattened_session() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            for session in [Some("page"), None, Some("bad\n")] {
+                let mut event = json!({"method": "Page.javascriptDialogOpening", "params": {"type": "confirm"}});
+                if let Some(id) = session { event["sessionId"] = json!(id); }
+                socket.send(Message::Text(event.to_string().into())).await?;
+            }
+            Ok(())
+        }).await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        assert_eq!(session.receive_event().await?.params["type"], "confirm");
+        session.set_auto_dismiss_dialogs(true);
+        assert_eq!(session.receive_event().await?.params["type"], "confirm");
+        assert!(matches!(
+            session.receive_event().await,
+            Err(CdpError::InvalidSessionId)
+        ));
+        assert_eq!(session.next_request_id, 1);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn receive_event_preserves_queued_order_and_late_replies_across_cancellation()
     -> TestResult {
         let (release, proceed) = tokio::sync::oneshot::channel();
@@ -2442,26 +2617,41 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn cdp_accessibility_helpers_share_timeout_and_explicit_close_semantics() -> TestResult {
-        let (endpoint, timeout_server) = start_mock(|mut socket| async move {
+    // Establish the WebSocket with the normal connection budget. Only the
+    // request under test should have a short deadline. Hold the response
+    // until the client observes the timeout, even on a busy runner.
+    async fn silent_peer(
+        method: &'static str,
+    ) -> TestResult<(
+        CdpSession,
+        tokio::sync::oneshot::Sender<()>,
+        JoinHandle<TestResult>,
+    )> {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (endpoint, server) = start_mock(move |mut socket| async move {
             let request = receive_json(&mut socket).await?;
-            if request.get("method").and_then(Value::as_str) != Some("Accessibility.enable") {
-                return Err(io::Error::other("unexpected accessibility timeout request").into());
+            if request["method"] != method {
+                return Err(io::Error::other("unexpected timeout request").into());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::timeout(Duration::from_secs(5), wait).await??;
             Ok(())
         })
         .await?;
-        let limits = CdpLimits {
-            operation_timeout: Duration::from_millis(25),
-            ..CdpLimits::default()
-        };
-        let mut timed_out = CdpSession::connect(endpoint, limits).await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        session.limits.operation_timeout = Duration::from_millis(25);
+        Ok((session, release, server))
+    }
+
+    #[tokio::test]
+    async fn cdp_accessibility_helpers_share_timeout_and_explicit_close_semantics() -> TestResult {
+        let (mut timed_out, release, timeout_server) = silent_peer("Accessibility.enable").await?;
         assert!(matches!(
             timed_out.accessibility_enable().await,
             Err(CdpError::Timeout)
         ));
+        release
+            .send(())
+            .map_err(|_| io::Error::other("mock stopped"))?;
         timeout_server.await??;
 
         let (endpoint, close_server) = start_mock(|mut socket| async move {
@@ -2772,21 +2962,14 @@ mod tests {
 
     #[tokio::test]
     async fn cdp_times_out_and_reports_peer_close() -> TestResult {
-        let (endpoint, timeout_server) = start_mock(|mut socket| async move {
-            let _request = receive_json(&mut socket).await?;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok(())
-        })
-        .await?;
-        let limits = CdpLimits {
-            operation_timeout: Duration::from_millis(25),
-            ..CdpLimits::default()
-        };
-        let mut session = CdpSession::connect(endpoint, limits).await?;
+        let (mut session, release, timeout_server) = silent_peer("Browser.getVersion").await?;
         assert!(matches!(
             session.send("Browser.getVersion", Value::Null).await,
             Err(CdpError::Timeout)
         ));
+        release
+            .send(())
+            .map_err(|_| io::Error::other("mock stopped"))?;
         timeout_server.await??;
 
         let (endpoint, close_server) = start_mock(|mut socket| async move {
