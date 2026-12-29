@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
 use tg_browser::{ExternalEngineError, discover_external_engine};
+use tg_core::{Cancellation, SystemClock};
+use tg_terminal::{TerminalTransactionControl, decode_external_frame_png_base64_controlled};
 
 const DOCUMENT: &str = r#"<!doctype html><meta charset="utf-8">
 <style>body{margin:0;background:white;color:black}h1{margin:8px;font:24px monospace}</style>
@@ -22,8 +24,12 @@ document.onkeydown = event => {
     }
 };
 document.onclick = () => {
-    heading.textContent = 'Clicked';
-    document.body.style.background = 'cyan';
+    // A compositor update can arrive before the click handler finishes its work.
+    document.body.style.background = 'silver';
+    setTimeout(() => {
+        heading.textContent = 'Clicked';
+        document.body.style.background = 'cyan';
+    }, 150);
 };
 </script>"#;
 const STATUS: &[u8] = b"\x1b[18;1H\x1b[0m\x1b[2K";
@@ -117,6 +123,38 @@ impl Session {
         }
     }
 
+    // A status row delimits a write, not a completed user action. Wait for the
+    // observable result within the same byte and absolute time limits.
+    fn repaint(
+        &mut self,
+        renderer: &str,
+        text: &str,
+        rgb: [u8; 3],
+        sixel: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let mut received = 0;
+        loop {
+            let frame = self
+                .until(STATUS)
+                .map_err(|error| format!("{renderer} did not display {text}: {error}"))?;
+            received += frame.len();
+            if received > MAX_CAPTURE || Instant::now() >= self.deadline {
+                return Err(
+                    format!("{renderer} exceeded the capture budget waiting for {text}").into(),
+                );
+            }
+            let ready = match renderer {
+                "hybrid" => frame.contains(text),
+                "sixel" => frame.contains(sixel),
+                "kitty" => kitty_background(&frame)? == Some(rgb),
+                _ => return Err("unknown test renderer".into()),
+            };
+            if ready {
+                return Ok(frame);
+            }
+        }
+    }
+
     fn finish(&mut self) -> Result<String, Box<dyn Error>> {
         self.input.write_all(b"\x03")?;
         let tail = self.until(b"\x1b[?1049l")?;
@@ -136,6 +174,31 @@ impl Session {
     }
 }
 
+// The last pixel in a band is clear of the heading. Its color distinguishes
+// the final browser paint from the intermediate gray frame.
+fn kitty_background(frame: &str) -> Result<Option<[u8; 3]>, Box<dyn Error>> {
+    let Some((_, tail)) = frame.rsplit_once("\x1b_Ga=T,") else {
+        return Ok(None);
+    };
+    let mut png = String::new();
+    for chunk in tail.split("\x1b_G") {
+        let (header, body) = chunk.split_once(';').ok_or("missing Kitty payload")?;
+        png.push_str(
+            body.split_once("\x1b\\")
+                .ok_or("unterminated Kitty chunk")?
+                .0,
+        );
+        if header.split(',').any(|field| field == "m=0") {
+            break;
+        }
+    }
+    let cancellation = Cancellation::new();
+    let clock = SystemClock::default();
+    let control = TerminalTransactionControl::new(&cancellation, &clock, None);
+    let image = decode_external_frame_png_base64_controlled(&png, Default::default(), &control)?;
+    Ok(image.pixels().last().map(|p| [p.red, p.green, p.blue]))
+}
+
 #[test]
 fn live_terminal_renders_and_repaints_then_restores_the_pty() -> Result<(), Box<dyn Error>> {
     let browser = match discover_external_engine(None) {
@@ -147,9 +210,9 @@ fn live_terminal_renders_and_repaints_then_restores_the_pty() -> Result<(), Box<
         let mut session = Session::start(renderer, &browser)?;
         let first = session.until(STATUS)?;
         session.input.write_all(b"x")?;
-        let second = session.until(STATUS)?;
+        let second = session.repaint(renderer, "Pressed", [0, 255, 0], ";2;0;100;0")?;
         session.input.write_all(b"\x1b[<0;8;6M\x1b[<0;8;6m")?;
-        let third = session.until(STATUS)?;
+        let third = session.repaint(renderer, "Clicked", [0, 255, 255], ";2;0;100;100")?;
         let tail = session.finish()?;
 
         assert!(first.contains("\x1b[?1049h"));
