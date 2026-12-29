@@ -15,6 +15,9 @@ cargo build --locked --release -p termglide
 The integration tests use local loopback fixtures. Tests that require Chrome return without running
 when no executable is discovered, so a green test command alone does not prove browser readiness.
 
+The separate Chrome integration job on Ubuntu checks that Chrome is available before
+running the live terminal and multi-tab tests. This check is required for promotion to main.
+
 ## Browser runtime check
 
 Run the public diagnostic and confirm `external_chrome.status` is `ready`:
@@ -27,7 +30,7 @@ Then run a real interactive PTY smoke against a local data URL:
 
 ```console
 ./target/release/termglide \
-  'data:text/html,<title>TermGlide 1.0</title><body>TermGlide 1.0</body>'
+  'data:text/html,<title>TermGlide 1.1</title><body>TermGlide 1.1</body>'
 ```
 
 Verify that a frame appears, input and resize work, `Ctrl-C` exits, the terminal is restored, the

@@ -2,15 +2,24 @@
 
 All notable changes to TermGlide are recorded here. The project follows Semantic Versioning.
 
-## Unreleased
+## [1.1.0] - 2026-12-29
+
+### Added
 
 - Add hybrid text over graphics, Kitty PNG and Sixel rendering with updates to changed bands.
 - Browse multiple tabs, open a command palette with Ctrl-K and restore recently closed URLs.
 - Start the address prompt without Chrome, load extra tabs on demand and stream changes from the foreground page.
 - Read and search wrapped page text with `r`, filter web links with `f`, and use `[` or `]` for history.
 - Start with `--reader` or use `dump --format text` for bounded plain-text output.
+
+### Fixed
+
 - Keep printable shortcuts in focused editors and support Unicode editing and paste in the address bar.
 - Refresh delayed page updates, reserve the status row for controls, and reduce redundant ANSI output.
+
+### Dependencies
+
+- Update rustls to 0.23.46 and rustls-webpki to 0.103.16.
 
 ## [1.0.0] - 2026-08-06
 
@@ -25,4 +34,5 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 - DOM, accessibility-tree, proxy, user-agent, viewport, image, JavaScript, and resource-limit
   controls.
 
+[1.1.0]: https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.1.0
 [1.0.0]: https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.0.0

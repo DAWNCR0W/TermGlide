@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-The `1.0.x` line is the only supported release line. Pre-1.0 development snapshots are not
-security-supported.
+Use the latest `1.1.x` release for the current dependency fixes. Pre-1.0 development
+snapshots are not security-supported.
 
 ## Reporting a vulnerability
 

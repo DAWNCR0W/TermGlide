@@ -16,14 +16,14 @@ and open one in another tab. All tabs in a session share an isolated temporary p
 _The [local demo](docs/demo.html) rendered from TermGlide’s hybrid ANSI output at 128 × 38.
 The text uses terminal glyphs. The mountains use colored block characters._
 
-## Try the development build
+## Try TermGlide 1.1
 
-The new renderers, tabs and reader are available from source on this branch. The released
-1.0.0 binaries predate these features.
+Download the archive and matching checksum from the [1.1.0 release](https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.1.0).
+Extract the executable, add it to your PATH and open two pages.
 
 ```console
-cargo build --locked --release -p termglide
-./target/release/termglide https://example.com --tab https://github.com/DAWNCR0W/TermGlide
+termglide doctor
+termglide https://example.com --tab https://github.com/DAWNCR0W/TermGlide
 ```
 
 Press `Ctrl-N` to load the second tab. Press `r` to read the README, `/` to find a phrase,
@@ -65,18 +65,9 @@ selected mode and Chrome installation.
 - A local Google Chrome, Chromium, or compatible Chromium executable.
 - An xterm-compatible TTY for interactive mode.
 
-Run the environment check first:
+If Chrome is installed outside the usual locations, pass `--browser-executable /absolute/path/to/chrome`.
 
-```console
-cargo run --locked -p termglide -- doctor
-```
-
-Use `--browser-executable /absolute/path/to/chrome` if automatic discovery cannot find the browser.
-
-## Build and run
-
-Prebuilt binaries for Linux, macOS, and Windows are published with each GitHub release; download
-the archive for your platform, extract it, and add `termglide` to your `PATH`. Or build from source:
+## Build from source
 
 ```console
 cargo build --locked --release -p termglide
