@@ -117,10 +117,11 @@ impl Config {
             .map_err(|error| ConfigError::Validation(error.to_string()))?;
         if !matches!(
             self.render.backend.as_str(),
-            "auto" | "cells" | "halfblock" | "quadrant" | "braille"
+            "auto" | "cells" | "halfblock" | "quadrant" | "braille" | "kitty" | "sixel" | "hybrid"
         ) {
             return Err(ConfigError::Validation(
-                "render.backend must be auto, cells, halfblock, quadrant, or braille".to_owned(),
+                "render.backend must be auto, cells, halfblock, quadrant, braille, kitty, sixel, or hybrid"
+                    .to_owned(),
             ));
         }
         if !self.network.proxy.is_empty() {
@@ -173,7 +174,11 @@ mod tests {
     fn unknown_and_removed_fields_are_rejected() {
         assert!(toml::from_str::<Config>("version=1\nunknown=true").is_err());
         let mut config = Config::default();
-        config.render.backend = "kitty".to_owned();
+        for protocol in ["kitty", "sixel", "hybrid"] {
+            config.render.backend = protocol.to_owned();
+            assert!(config.validate().is_ok());
+        }
+        config.render.backend = "unknown".to_owned();
         assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
     }
 

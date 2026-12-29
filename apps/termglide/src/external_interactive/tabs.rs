@@ -1,0 +1,564 @@
+//! One supervised Chrome process, one CDP connection and one foreground renderer.
+//! Command-line tabs are materialized on first use. Live tabs retain their own
+//! document and history in Chrome and only lightweight panel state in the client.
+
+use std::collections::VecDeque;
+
+use serde_json::json;
+use tg_core::{Cancellation, SystemClock};
+use tg_network::{CdpError, CdpEvent, CdpSession};
+use tg_terminal::{
+    InputEvent, KeyCode, KeyEventKind, Modifiers, MouseButton, TerminalTransactionControl,
+};
+use url::Url;
+
+use super::controls::{self, Action, Controls, View};
+use super::tab_ui::{self, Command, Palette, PaletteAction};
+use super::{
+    ABOUT_BLANK, ExternalInteractiveError as Error, ExternalInteractiveState as State,
+    RunningExternalEngine as Engine, ZoomDirection, apply_zoom, page_rows,
+};
+
+const LIMIT: usize = 16;
+
+#[derive(Default)]
+pub(super) struct Tabs {
+    entries: Vec<Tab>,
+    active: usize,
+    closed: VecDeque<Url>,
+    pub(super) palette: Option<Palette>,
+    // Targets for which closeTarget succeeded can remain discoverable until
+    // Chrome finishes its asynchronous teardown.
+    closing: VecDeque<String>,
+}
+
+struct Tab {
+    url: Url,
+    title: String,
+    id: Option<String>,
+    session: Option<String>,
+    saved: Option<Controls>,
+    zoom: Option<super::LayoutDensity>,
+}
+
+impl Tab {
+    fn pending(url: Url) -> Self {
+        Self {
+            url,
+            title: String::new(),
+            id: None,
+            session: None,
+            saved: None,
+            zoom: None,
+        }
+    }
+    fn label(&self) -> String {
+        let host = self.url.host_str().unwrap_or_default();
+        if !self.title.is_empty()
+            && (host.is_empty() || !self.title.starts_with(host))
+            && !self.title.contains('?')
+            && !self.title.contains('#')
+            && !["data:", "file:", "http:", "https:", "about:"]
+                .iter()
+                .any(|prefix| self.title.starts_with(prefix))
+        {
+            return self.title.clone();
+        }
+        self.url
+            .host_str()
+            .unwrap_or(match self.url.scheme() {
+                "data" => "Data page",
+                "file" => "Local file",
+                _ => "New tab",
+            })
+            .to_owned()
+    }
+}
+
+fn permitted(raw: &str) -> Option<Url> {
+    if raw.len() > tg_url::MAX_ADDRESS_BYTES {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    (url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.scheme(),
+            "http" | "https" | "data" | "file" | "about" | "blob"
+        ))
+    .then_some(url)
+}
+
+impl Tabs {
+    pub(super) fn full(&self) -> bool {
+        self.entries.len() >= LIMIT
+    }
+    pub(super) fn multiple(&self) -> bool {
+        self.entries.len() > 1
+    }
+    pub(super) fn new(first: &Url, others: &[String]) -> Result<Self, Error> {
+        if others.len() >= LIMIT {
+            return Err(Error::InvalidRequest { field: "tab count" });
+        }
+        let mut entries = vec![Tab::pending(first.clone())];
+        for raw in others {
+            let url = permitted(raw).ok_or(Error::InvalidRequest { field: "tab URL" })?;
+            entries.push(Tab::pending(url));
+        }
+        Ok(Self {
+            entries,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn bind(&mut self, id: String, session: String) {
+        // Recovery can replace the browser. Other tabs will reopen lazily and
+        // stale session IDs must never cross into the replacement process.
+        for tab in &mut self.entries {
+            tab.id = None;
+            tab.session = None;
+        }
+        self.closing.clear();
+        self.entries[self.active].id = Some(id);
+        self.entries[self.active].session = Some(session);
+    }
+
+    pub(super) fn rows(&self, screen_rows: u16) -> u16 {
+        screen_rows - u16::from(self.entries.len() > 1 && screen_rows >= 4)
+    }
+
+    fn titles(&self) -> Vec<String> {
+        self.entries.iter().map(Tab::label).collect()
+    }
+
+    pub(super) fn strip(
+        &self,
+        out: &mut Vec<u8>,
+        columns: u16,
+        screen_rows: u16,
+    ) -> std::io::Result<()> {
+        if self.rows(screen_rows) < screen_rows {
+            tab_ui::strip(out, &self.titles(), self.active, columns, screen_rows)?;
+        }
+        Ok(())
+    }
+
+    fn remember(&mut self, url: Url) {
+        if !matches!(url.scheme(), "https" | "http" | "file" | "data") {
+            return;
+        }
+        if self.closed.len() == LIMIT {
+            self.closed.pop_front();
+        }
+        self.closed.push_back(url);
+    }
+
+    fn id_index(&self, id: &str) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|tab| tab.id.as_deref() == Some(id))
+    }
+}
+
+impl State {
+    pub(super) fn palette_visible(&self) -> bool {
+        self.tabs.palette.is_some()
+    }
+    pub(super) fn shows_page(&self) -> bool {
+        !self.palette_visible() && matches!(self.controls.view, View::Page)
+    }
+
+    pub(super) fn metadata(&mut self, event: &CdpEvent, session_id: &str) -> bool {
+        if event.method == "Target.targetInfoChanged" || event.method == "Target.targetCreated" {
+            let info = &event.params["targetInfo"];
+            if info["type"] != "page" {
+                return false;
+            }
+            if let Some(index) = info["targetId"]
+                .as_str()
+                .and_then(|id| self.tabs.id_index(id))
+            {
+                let tab = &mut self.tabs.entries[index];
+                let title = info["title"].as_str().unwrap_or_default();
+                tab.title = title.chars().take(256).collect();
+                if let Some(url) = info["url"].as_str().and_then(permitted) {
+                    tab.url = url.clone();
+                    if index == self.tabs.active {
+                        self.target = url;
+                    }
+                }
+            } else if event.method == "Target.targetCreated" {
+                return true;
+            }
+        } else if event.method == "Target.targetDestroyed" {
+            if let Some(id) = event.params["targetId"].as_str() {
+                self.tabs.closing.retain(|i| i != id);
+                return self.tabs.id_index(id).is_some();
+            }
+        } else if event.method == "Page.frameNavigated"
+            && event.session_id.as_deref() == Some(session_id)
+        {
+            let frame = &event.params["frame"];
+            if frame.get("parentId").is_none()
+                && let Some(url) = frame["url"].as_str().and_then(permitted)
+            {
+                self.target = url.clone();
+                self.tabs.entries[self.tabs.active].url = url;
+            }
+        }
+        false
+    }
+
+    pub(super) async fn sync_tabs(
+        &mut self,
+        engine: &mut Engine,
+        cancel: &Cancellation,
+        clock: &SystemClock,
+    ) -> Result<Action, Error> {
+        let pages = engine.cdp.page_targets().await?;
+        let active_id = self.tabs.entries[self.tabs.active].id.clone();
+        let old_index = self.tabs.active;
+        self.tabs.entries.retain(|t| {
+            t.id.as_ref()
+                .is_none_or(|id| pages.iter().any(|p| p.target_id == *id))
+        });
+        let current = active_id.and_then(|id| self.tabs.id_index(&id));
+        let mut added = None;
+        for page in pages {
+            if self.tabs.id_index(&page.target_id).is_some()
+                || self.tabs.closing.contains(&page.target_id)
+            {
+                continue;
+            }
+            if self.tabs.entries.len() >= LIMIT {
+                let _ = engine.cdp.close_page(&page.target_id).await;
+                self.controls.notice = Some("Tab limit reached");
+                continue;
+            }
+            let Some(url) = permitted(&page.url).or_else(|| {
+                page.url
+                    .is_empty()
+                    .then(|| Url::parse(ABOUT_BLANK).ok())
+                    .flatten()
+            }) else {
+                continue;
+            };
+            let mut tab = Tab::pending(url);
+            tab.id = Some(page.target_id);
+            tab.title = page.title.chars().take(256).collect();
+            added = Some(self.tabs.entries.len());
+            self.tabs.entries.push(tab);
+        }
+        if self.tabs.entries.is_empty() {
+            return Ok(Action::Quit);
+        }
+        self.tabs.active = current.unwrap_or(0);
+        let index = added
+            .or(current)
+            .unwrap_or(old_index.min(self.tabs.entries.len() - 1));
+        if current == Some(index) && self.rows == self.tabs.rows(self.screen_rows) {
+            return Ok(Action::Controls);
+        }
+        self.tabs.palette = None;
+        self.select_tab(engine, index, current.is_some(), cancel, clock)
+            .await
+    }
+
+    async fn select_tab(
+        &mut self,
+        engine: &mut Engine,
+        index: usize,
+        save: bool,
+        cancel: &Cancellation,
+        clock: &SystemClock,
+    ) -> Result<Action, Error> {
+        if index >= self.tabs.entries.len() {
+            return Ok(Action::Ignore);
+        }
+        engine.stop_feed().await?;
+        let old = self.tabs.active;
+        let changed = old != index || !save;
+        if save && changed {
+            let tab = &mut self.tabs.entries[old];
+            tab.url = self.target.clone();
+            tab.zoom = self.layout_density;
+            let next = self.controls.fresh(false);
+            self.controls.consumed = None;
+            tab.saved = Some(std::mem::replace(&mut self.controls, next));
+        }
+        let tab = &mut self.tabs.entries[index];
+        let created = tab.id.is_none();
+        if created {
+            tab.id = Some(engine.cdp.create_page().await?);
+        }
+        let id = tab.id.as_deref().ok_or(Error::StateUnavailable)?;
+        if tab.session.is_none() {
+            let mut target = engine.cdp.attach_page(id).await?;
+            target.page_enable().await?;
+            tab.session = Some(target.session_id().to_string());
+        }
+        engine.cdp.activate_page(id).await?;
+        engine.target_session_id = tab.session.clone().ok_or(Error::StateUnavailable)?;
+        if changed {
+            let home = created && matches!(tab.url.as_str(), ABOUT_BLANK | "about:newtab");
+            self.controls = tab
+                .saved
+                .take()
+                .unwrap_or_else(|| self.controls.fresh(home));
+            self.target = if home {
+                Url::parse(ABOUT_BLANK)?
+            } else {
+                tab.url.clone()
+            };
+            self.layout_density = tab.zoom.or(self.default_density);
+        }
+        self.tabs.active = index;
+        let rows = self.tabs.rows(self.screen_rows);
+        let (viewport, input) = self.prepare_resize(self.columns, rows)?;
+        let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+        target
+            .set_device_metrics(viewport.width(), viewport.height(), self.device_scale)
+            .await?;
+        let control = TerminalTransactionControl::new(cancel, clock, None);
+        self.commit_resize(viewport, input, self.columns, rows, &control)?;
+        self.frame.reset_controlled(&control)?;
+        self.invalidate_image();
+        if created && self.target.as_str() != ABOUT_BLANK {
+            let url = self.target.clone();
+            controls::navigate(engine, self, url).await?;
+        }
+        Ok(Action::Render)
+    }
+
+    pub(super) async fn new_tab(
+        &mut self,
+        engine: &mut Engine,
+        url: Url,
+        cancel: &Cancellation,
+        clock: &SystemClock,
+    ) -> Result<Action, Error> {
+        if self.tabs.entries.len() >= LIMIT {
+            self.controls.notice = Some("Tab limit reached (16)");
+            return Ok(Action::Controls);
+        }
+        let next = self.tabs.entries.len();
+        self.tabs.entries.push(Tab::pending(url));
+        self.select_tab(engine, next, true, cancel, clock).await
+    }
+
+    async fn close_tab(
+        &mut self,
+        engine: &mut Engine,
+        cancel: &Cancellation,
+        clock: &SystemClock,
+    ) -> Result<Action, Error> {
+        if self.tabs.entries.len() == 1 {
+            return Ok(Action::Quit);
+        }
+        engine.stop_feed().await?;
+        let old = self.tabs.active;
+        let id = self.tabs.entries[old]
+            .id
+            .clone()
+            .ok_or(Error::StateUnavailable)?;
+        engine.cdp.close_page(&id).await?;
+        self.tabs.closing.push_back(id);
+        if self.tabs.closing.len() > LIMIT {
+            self.tabs.closing.pop_front();
+        }
+        self.tabs.remember(self.target.clone());
+        self.tabs.entries.remove(old);
+        let index = old.min(self.tabs.entries.len() - 1);
+        self.select_tab(engine, index, false, cancel, clock).await
+    }
+}
+
+pub(super) async fn discover(cdp: &mut CdpSession) -> Result<(), CdpError> {
+    // Only receive top-level pages. Worker and subframe targets cannot become tabs.
+    cdp.send(
+        "Target.setDiscoverTargets",
+        json!({"discover":true,"filter":[{"type":"page"}]}),
+    )
+    .await?;
+    Ok(())
+}
+
+fn key_command(input: &InputEvent) -> Option<Command> {
+    let InputEvent::Key {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    if modifiers.contains(Modifiers::CONTROL) {
+        return match code {
+            KeyCode::Character('t' | 'T') => Some(Command::New),
+            KeyCode::Character('w' | 'W') => Some(Command::Close),
+            KeyCode::Character('n' | 'N') | KeyCode::PageDown => Some(Command::Next),
+            KeyCode::Character('p' | 'P') | KeyCode::PageUp => Some(Command::Previous),
+            KeyCode::Tab if modifiers.contains(Modifiers::SHIFT) => Some(Command::Previous),
+            KeyCode::Tab => Some(Command::Next),
+            _ => None,
+        };
+    }
+    if modifiers.contains(Modifiers::ALT) {
+        return match code {
+            KeyCode::Character(c @ '1'..='9') => Some(Command::Switch((*c as u8 - b'1') as usize)),
+            KeyCode::Character('u' | 'U') => Some(Command::Reopen),
+            _ => None,
+        };
+    }
+    None
+}
+
+pub(super) async fn route(
+    running: &mut Option<Engine>,
+    state: &mut State,
+    input: &InputEvent,
+    cancel: &Cancellation,
+    clock: &SystemClock,
+) -> Result<Option<Action>, Error> {
+    let rows = page_rows(state.rows);
+    let toggle = matches!(input,InputEvent::Key{code:KeyCode::Character('k'|'K'),modifiers,kind:KeyEventKind::Press,..} if modifiers.contains(Modifiers::CONTROL))
+        || matches!(
+            input,
+            InputEvent::Key {
+                code: KeyCode::Function(4),
+                kind: KeyEventKind::Press,
+                ..
+            }
+        );
+    if toggle {
+        state.tabs.palette = if state.palette_visible() {
+            None
+        } else {
+            Some(Palette::new(
+                &state.tabs.titles(),
+                state.tabs.active,
+                !state.tabs.closed.is_empty(),
+            ))
+        };
+        return Ok(Some(Action::Render));
+    }
+    let strip_hit = match input {
+        InputEvent::Mouse {
+            button: MouseButton::Left,
+            column,
+            row,
+            pressed: true,
+            ..
+        } if state.rows < state.screen_rows && *row == state.rows => tab_ui::hit(
+            &state.tabs.titles(),
+            state.tabs.active,
+            state.columns,
+            *column,
+        ),
+        _ => None,
+    };
+    let command = if let Some(command) = key_command(input).or(strip_hit) {
+        command
+    } else if let Some(palette) = &mut state.tabs.palette {
+        match palette.input(input, rows) {
+            PaletteAction::Ignore => return Ok(Some(Action::Ignore)),
+            PaletteAction::Redraw => return Ok(Some(Action::Render)),
+            PaletteAction::Cancel => {
+                state.tabs.palette = None;
+                return Ok(Some(Action::Render));
+            }
+            PaletteAction::Run(command) => command,
+        }
+    } else {
+        return Ok(None);
+    };
+    let from_palette = state.tabs.palette.take().is_some();
+    let engine = running.as_mut().ok_or(Error::StateUnavailable)?;
+    let count = state.tabs.entries.len();
+    let active = state.tabs.active;
+    let action = match command {
+        Command::New => {
+            state
+                .new_tab(engine, Url::parse(ABOUT_BLANK)?, cancel, clock)
+                .await?
+        }
+        Command::Close => state.close_tab(engine, cancel, clock).await?,
+        Command::Reopen => {
+            if count < LIMIT
+                && let Some(url) = state.tabs.closed.pop_back()
+            {
+                state.new_tab(engine, url, cancel, clock).await?
+            } else {
+                state.controls.notice = Some(if count >= LIMIT {
+                    "Tab limit reached (16)"
+                } else {
+                    "No closed tabs"
+                });
+                Action::Controls
+            }
+        }
+        Command::Next | Command::Previous | Command::Switch(_) => {
+            let index = match command {
+                Command::Next => (active + 1) % count,
+                Command::Previous => (active + count - 1) % count,
+                Command::Switch(index) => index,
+                _ => active,
+            };
+            if index == active || index >= count {
+                Action::Ignore
+            } else {
+                state.select_tab(engine, index, true, cancel, clock).await?
+            }
+        }
+        Command::Quit => Action::Quit,
+        Command::Address => {
+            state.controls.address = Some(Default::default());
+            Action::Controls
+        }
+        Command::Help => {
+            state.controls.address = None;
+            state.controls.view = View::Help;
+            Action::Render
+        }
+        Command::Reader => {
+            state.controls.address = None;
+            state.open_reader(engine).await;
+            Action::Render
+        }
+        Command::Links => {
+            state.controls.address = None;
+            controls::open_links(engine, state).await?
+        }
+        Command::Back | Command::Forward => {
+            controls::history(engine, state, if command == Command::Back { -1 } else { 1 }).await?
+        }
+        Command::Reload => {
+            state.controls.view = View::Page;
+            state.controls.address = None;
+            controls::reload(engine).await?
+        }
+        Command::ZoomIn | Command::ZoomOut => {
+            state.controls.address = None;
+            state.controls.view = View::Page;
+            apply_zoom(
+                running,
+                state,
+                if command == Command::ZoomIn {
+                    ZoomDirection::In
+                } else {
+                    ZoomDirection::Out
+                },
+                cancel,
+                clock,
+            )
+            .await?;
+            Action::Render
+        }
+    };
+    Ok(Some(if from_palette && !matches!(action, Action::Quit) {
+        Action::Render
+    } else {
+        action
+    }))
+}

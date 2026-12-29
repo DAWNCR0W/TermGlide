@@ -1273,11 +1273,12 @@ dependencies = [
 
 [[package]]
 name = "termglide"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "portable-pty",
  "serde",
  "serde_json",
  "tg-browser",
@@ -1291,6 +1292,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "unicode-width",
  "url",
 ]
@@ -1307,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "tg-browser"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -1324,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "tg-config"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "tg-url",
@@ -1335,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "tg-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -1344,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "tg-network"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -1356,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "tg-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "crossterm",
  "directories",
@@ -1367,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "tg-terminal"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "bitflags 2.13.0",
@@ -1381,7 +1383,7 @@ dependencies = [
 
 [[package]]
 name = "tg-url"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror 2.0.18",
  "url",

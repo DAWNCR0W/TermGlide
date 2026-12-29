@@ -7,7 +7,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use url::Url;
 
-const MAX_ADDRESS_BYTES: usize = 32 * 1024;
+pub const MAX_ADDRESS_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BrowserUrl {
@@ -70,6 +70,14 @@ pub enum UrlError {
     SchemeBlocked(String),
 }
 
+/// Use the same host handling and query encoding in the CLI and address bar.
+pub fn resolve_address(input: &str, search_template: &str) -> Result<BrowserUrl, UrlError> {
+    match classify_address(input)? {
+        AddressInput::Url(url) => Ok(*url),
+        AddressInput::SearchQuery(query) => SearchEngine::new(search_template)?.resolve(&query),
+    }
+}
+
 pub fn classify_address(input: &str) -> Result<AddressInput, UrlError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -79,8 +87,40 @@ pub fn classify_address(input: &str) -> Result<AddressInput, UrlError> {
         return Err(UrlError::TooLong);
     }
 
-    if let Ok(url) = BrowserUrl::parse(trimmed) {
+    let parsed = BrowserUrl::parse(trimmed);
+    if let Ok(url) = parsed {
         return Ok(AddressInput::Url(Box::new(url)));
+    }
+
+    // Reject explicit destinations locally. A host with a port is also a
+    // syntactically valid scheme, so handle it before rejecting unknown schemes.
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let scheme = prefix.to_ascii_lowercase();
+        let explicit = prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if explicit
+            && (rest.starts_with("//")
+                || matches!(
+                    scheme.as_str(),
+                    "http"
+                        | "https"
+                        | "javascript"
+                        | "mailto"
+                        | "tel"
+                        | "sms"
+                        | "file"
+                        | "data"
+                        | "blob"
+                        | "about"
+                ))
+        {
+            return parsed.map(|url| AddressInput::Url(Box::new(url)));
+        }
     }
 
     if looks_like_host(trimmed) {
@@ -90,8 +130,7 @@ pub fn classify_address(input: &str) -> Result<AddressInput, UrlError> {
             "https"
         };
         return BrowserUrl::parse(&format!("{scheme}://{trimmed}"))
-            .map(|url| AddressInput::Url(Box::new(url)))
-            .or_else(|_| Ok(AddressInput::SearchQuery(trimmed.to_owned())));
+            .map(|url| AddressInput::Url(Box::new(url)));
     }
 
     Ok(AddressInput::SearchQuery(trimmed.to_owned()))
@@ -174,6 +213,34 @@ mod tests {
         assert_eq!(local.serialized(), "http://localhost:3000/");
         assert!(matches!(
             classify_address("terminal browser")?,
+            AddressInput::SearchQuery(_)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn address_resolution_preserves_local_urls_and_encodes_queries() -> Result<(), Box<dyn Error>> {
+        let template = "https://example.org/find?s={query}";
+        assert_eq!(
+            super::resolve_address("localhost:8080/page", template)?.serialized(),
+            "http://localhost:8080/page"
+        );
+        assert_eq!(
+            super::resolve_address("한글 & C++", template)?.serialized(),
+            "https://example.org/find?s=%ED%95%9C%EA%B8%80+%26+C%2B%2B"
+        );
+        for invalid in [
+            "https://[",
+            "mailto:person@example.org",
+            "tel:123",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "localhost:99999",
+        ] {
+            assert!(super::resolve_address(invalid, template).is_err());
+        }
+        assert!(matches!(
+            classify_address("site:example.org rust")?,
             AddressInput::SearchQuery(_)
         ));
         Ok(())

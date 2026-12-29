@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::Value;
 use tg_browser::{
     ExternalEngineError, ExternalEngineLaunchOptions, ExternalEngineProcess,
@@ -591,9 +592,21 @@ async fn serve_origin(
     cancellation: Cancellation,
 ) -> Result<(), LoopbackServerError> {
     let mut accepted = 0usize;
+    // Chromium may preconnect without writing any bytes. Poll accepted sockets
+    // independently so a spare socket cannot starve real navigations.
+    let mut connections = FuturesUnordered::new();
     loop {
         let accepted_connection = tokio::select! {
-            () = cancellation.cancelled() => return Ok(()),
+            () = cancellation.cancelled() => {
+                while let Some(result) = connections.next().await {
+                    result?;
+                }
+                return Ok(());
+            }
+            Some(result) = connections.next(), if !connections.is_empty() => {
+                result?;
+                continue;
+            }
             result = timeout(SERVER_ACCEPT_TIMEOUT, listener.accept()) => {
                 result.map_err(|_| LoopbackServerError::AcceptTimeout)?
             }
@@ -612,7 +625,7 @@ async fn serve_origin(
                 maximum: MAX_SERVER_CONNECTIONS,
             });
         }
-        serve_connection(stream, role, &cancellation).await?;
+        connections.push(serve_connection(stream, role, &cancellation));
     }
 }
 
@@ -623,9 +636,7 @@ async fn serve_connection(
 ) -> Result<(), LoopbackServerError> {
     let path = tokio::select! {
         () = cancellation.cancelled() => return Ok(()),
-        result = timeout(SERVER_REQUEST_TIMEOUT, read_http_path(&mut stream)) => {
-            result.map_err(|_| LoopbackServerError::RequestTimeout)??
-        }
+        result = read_http_path(&mut stream) => result?,
     };
     let Some(path) = path else {
         return Ok(());
@@ -641,6 +652,7 @@ async fn serve_connection(
 }
 
 async fn read_http_path(stream: &mut TcpStream) -> Result<Option<String>, LoopbackServerError> {
+    let deadline = tokio::time::Instant::now() + SERVER_REQUEST_TIMEOUT;
     let mut buffer = [0_u8; MAX_REQUEST_BYTES];
     let mut used = 0usize;
     loop {
@@ -649,12 +661,16 @@ async fn read_http_path(stream: &mut TcpStream) -> Result<Option<String>, Loopba
                 maximum: MAX_REQUEST_BYTES,
             });
         }
-        let read = match stream.read(&mut buffer[used..]).await {
-            Ok(read) => read,
+        let read = match tokio::time::timeout_at(deadline, stream.read(&mut buffer[used..])).await {
+            // A connection without a single byte is only a preconnect. A partial
+            // HTTP header must still meet the existing whole-request deadline.
+            Err(_) if used == 0 => return Ok(None),
+            Err(_) => return Err(LoopbackServerError::RequestTimeout),
+            Ok(Ok(read)) => read,
             // Chrome may abort the request and reset the connection; on Windows that
             // surfaces as a connection reset, which is not a fixture failure.
-            Err(source) if client_gone(&source) => return Ok(None),
-            Err(source) => return Err(loopback_io("read request", source)),
+            Ok(Err(source)) if client_gone(&source) => return Ok(None),
+            Ok(Err(source)) => return Err(loopback_io("read request", source)),
         };
         if read == 0 {
             if used == 0 {
@@ -924,4 +940,26 @@ impl Drop for TestRoot {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+#[tokio::test]
+async fn idle_preconnect_does_not_block_a_second_connection() -> TestResult {
+    let server = LoopbackOrigin::start(OriginRole::Primary).await?;
+    let address = server.origin().trim_start_matches("http://");
+    // Keep a speculative connection open and send the HTTP request on another.
+    // Complete the request before the idle socket's read deadline expires.
+    let idle = timeout(SERVER_START_TIMEOUT, TcpStream::connect(address)).await??;
+    let mut client = timeout(SERVER_START_TIMEOUT, TcpStream::connect(address)).await??;
+    let mut response = Vec::new();
+    timeout(SERVER_START_TIMEOUT, async {
+        client
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        client.read_to_end(&mut response).await
+    })
+    .await??;
+    drop(idle);
+    server.shutdown().await?;
+    assert!(response.starts_with(b"HTTP/1.1 204 No Content"));
+    Ok(())
 }

@@ -1,0 +1,336 @@
+//! Keyboard navigation for links in the main document.
+
+use std::io::{self, Write};
+
+use tg_network::{CdpError, CdpTargetSession};
+use tg_terminal::{InputEvent, KeyCode, KeyEventKind};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use url::Url;
+
+use crate::address_bar::{AddressBar, Edit};
+
+const MAX_LINKS: usize = 200;
+const MAX_URL_BYTES: usize = 8192;
+const MAX_LABEL_BYTES: usize = 1024;
+
+// Bound both the number of layout checks and the size of the CDP reply.
+const ANCHORS: &str = r#"(() => {
+    const links = document.links;
+    const result = [];
+    for (let i = 0; i < links.length && i < 2000 && result.length < 200; i++) {
+        const a = links[i];
+        if (a.localName !== 'a' || !['http:', 'https:'].includes(a.protocol) ||
+            a.username || a.password || a.href.length > 8192) continue;
+        if (!a.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+        const rect = a.getBoundingClientRect();
+        if (!rect.width || !rect.height) continue;
+        const label = a.innerText || a.getAttribute('aria-label') || a.title ||
+            a.querySelector('img[alt]')?.alt || '';
+        result.push([a.href, label.slice(0, 256).toWellFormed()]);
+    }
+    return result;
+})()"#;
+
+pub(crate) enum LinkAction {
+    Open(Url),
+    Close,
+    Redraw,
+    Ignore,
+}
+
+struct Link {
+    url: Url,
+    origin: String,
+    label: String,
+}
+
+impl Link {
+    fn parse(href: &str, label: &str) -> Option<Self> {
+        if href.len() > MAX_URL_BYTES || href.chars().any(char::is_control) {
+            return None;
+        }
+        let url = Url::parse(href).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let origin = url.origin().ascii_serialization();
+        let label = clean(&label[..label.floor_char_boundary(MAX_LABEL_BYTES)]);
+        let label = if label.is_empty() {
+            url.path().to_owned()
+        } else {
+            label
+        };
+        Some(Self { url, origin, label })
+    }
+}
+
+pub(crate) struct Links {
+    all: Vec<Link>,
+    visible: Vec<usize>,
+    selected: usize,
+    filter: AddressBar,
+}
+
+impl Links {
+    pub(crate) async fn load(target: &mut CdpTargetSession<'_>) -> Result<Option<Self>, CdpError> {
+        let evaluation = target.runtime_evaluate(ANCHORS, true).await?;
+        if evaluation.exception_details.is_some() {
+            return Err(CdpError::InvalidResponse("visible links"));
+        }
+        let entries = evaluation.result["value"]
+            .as_array()
+            .ok_or(CdpError::InvalidResponse("visible links"))?;
+        let all = entries
+            .iter()
+            .take(MAX_LINKS)
+            .filter_map(|entry| Link::parse(entry[0].as_str()?, entry[1].as_str()?))
+            .collect::<Vec<_>>();
+        Ok((!all.is_empty()).then(|| Self::new(all)))
+    }
+
+    fn new(all: Vec<Link>) -> Self {
+        Self {
+            visible: (0..all.len()).collect(),
+            all,
+            selected: 0,
+            filter: AddressBar::default(),
+        }
+    }
+
+    pub(crate) fn status(&self) -> String {
+        let position = if self.visible.is_empty() {
+            0
+        } else {
+            self.selected + 1
+        };
+        format!(
+            "Links {position}/{}  Esc Back  Ctrl-C Quit  Enter Open  Type to filter  Up/Down  PgUp/PgDn",
+            self.visible.len()
+        )
+    }
+
+    pub(crate) fn handle_input(&mut self, input: &InputEvent, rows: u16) -> LinkAction {
+        let page = usize::from(rows.saturating_sub(1)).max(1);
+        if let InputEvent::Key { code, kind, .. } = input
+            && *kind != KeyEventKind::Release
+        {
+            let next = match code {
+                KeyCode::Up => self.selected.saturating_sub(1),
+                KeyCode::Down => self.selected + 1,
+                KeyCode::PageUp => self.selected.saturating_sub(page),
+                KeyCode::PageDown => self.selected + page,
+                KeyCode::Home => 0,
+                KeyCode::End => self.visible.len().saturating_sub(1),
+                _ => return self.edit_filter(input),
+            };
+            self.selected = next.min(self.visible.len().saturating_sub(1));
+            return LinkAction::Redraw;
+        }
+        self.edit_filter(input)
+    }
+
+    fn edit_filter(&mut self, input: &InputEvent) -> LinkAction {
+        match self.filter.edit(input) {
+            Edit::Submit => self
+                .visible
+                .get(self.selected)
+                .map_or(LinkAction::Ignore, |&index| {
+                    LinkAction::Open(self.all[index].url.clone())
+                }),
+            Edit::Cancel => LinkAction::Close,
+            Edit::None => LinkAction::Ignore,
+            Edit::Redraw => {
+                let query = clean(self.filter.text()).to_lowercase();
+                self.visible.clear();
+                for (index, link) in self.all.iter().enumerate() {
+                    if link.origin.contains(&query) || link.label.to_lowercase().contains(&query) {
+                        self.visible.push(index);
+                    }
+                }
+                self.selected = 0;
+                LinkAction::Redraw
+            }
+        }
+    }
+
+    pub(crate) fn draw(&self, out: &mut Vec<u8>, columns: u16, rows: u16) -> io::Result<()> {
+        let width = usize::from(columns);
+        let header = usize::from(rows > 1);
+        let page = usize::from(rows) - header;
+        let first = self.selected / page.max(1) * page;
+        for row in 0..usize::from(rows) {
+            write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
+            if row < header {
+                let filter = format!("Filter: {}", clean(self.filter.text()));
+                write!(out, "{}", fit(&filter, width))?;
+                continue;
+            }
+            let position = first + row - header;
+            let Some(&index) = self.visible.get(position) else {
+                if position == 0 {
+                    write!(out, "{}", fit("No matching links", width))?;
+                }
+                continue;
+            };
+            let link = &self.all[index];
+            // Keep the destination ahead of the untrusted label, even on narrow screens.
+            let line = format!("{}  {}", link.origin, link.label);
+            let line = fit(&line, width);
+            if position == self.selected {
+                write!(out, "\x1b[7m{line}\x1b[0m")?;
+            } else {
+                write!(out, "{line}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn clean(text: &str) -> String {
+    let mut safe = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => {}
+            ch if ch.is_whitespace() => {
+                if !safe.is_empty() && !safe.ends_with(' ') {
+                    safe.push(' ');
+                }
+            }
+            ch if !ch.is_control() => safe.push(ch),
+            _ => {}
+        }
+    }
+    safe.truncate(safe.trim_end().len());
+    safe
+}
+
+fn fit(text: &str, columns: usize) -> String {
+    if text.width() <= columns {
+        return text.to_owned();
+    }
+    if columns == 0 {
+        return String::new();
+    }
+    let mut remaining = columns - 1;
+    let mut line = String::new();
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if width > remaining {
+            break;
+        }
+        line.push_str(grapheme);
+        remaining -= width;
+    }
+    line.push('…');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_terminal::Modifiers;
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key {
+            code,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Press,
+            shifted_key: None,
+            base_layout_key: None,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn only_http_destinations_without_credentials_or_controls_are_openable() {
+        for href in [
+            "javascript:alert(1)",
+            "file:///tmp/page",
+            "data:text/html,hello",
+            "https://user@example.com/",
+            "https://user:pass@example.com/",
+            "https://example.com/\n",
+            "https://example.com/\u{9b}",
+        ] {
+            assert!(Link::parse(href, "label").is_none());
+        }
+    }
+
+    #[test]
+    fn draw_shows_actual_origin_without_query_fragment_or_terminal_controls() -> io::Result<()> {
+        let link = Link::parse(
+            "https://example.org:8443/page?hidden=1#secret",
+            "가\x1b[2J\u{9b}\u{202e}나\n끝",
+        )
+        .ok_or_else(|| io::Error::other("missing link"))?;
+        let links = Links::new(vec![link]);
+        let mut out = Vec::new();
+        links.draw(&mut out, 100, 2)?;
+        let line = String::from_utf8_lossy(&out);
+        assert!(line.contains("https://example.org:8443  가[2J나 끝"));
+        assert!(!line.contains("hidden") && !line.contains("secret"));
+        assert!(
+            !line.contains("\x1b[2J") && !line.contains('\u{202e}') && !line.contains('\u{9b}')
+        );
+        assert!(links.status().contains("Ctrl-C Quit"));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_and_keyboard_selection_keep_the_full_url() {
+        let mut links = Links::new(
+            [
+                ("https://other.test/", "Intro"),
+                ("https://docs.test/first", "가이드"),
+                ("https://docs.test/second?x=1#section", "Guide"),
+            ]
+            .into_iter()
+            .filter_map(|(href, label)| Link::parse(href, label))
+            .collect(),
+        );
+        links.handle_input(&InputEvent::Paste("DOCS".into()), 2);
+        assert_eq!(links.visible.len(), 2);
+        links.handle_input(&key(KeyCode::PageDown), 2);
+        assert!(matches!(links.handle_input(&key(KeyCode::Enter), 2),
+            LinkAction::Open(url) if url.as_str() == "https://docs.test/second?x=1#section"));
+        links.handle_input(&key(KeyCode::Character('x')), 2);
+        assert!(matches!(
+            links.handle_input(&key(KeyCode::Enter), 2),
+            LinkAction::Ignore
+        ));
+        assert!(matches!(
+            links.handle_input(&key(KeyCode::Escape), 2),
+            LinkAction::Close
+        ));
+    }
+
+    #[test]
+    fn narrow_terminals_never_split_graphemes_or_hide_the_selection() -> io::Result<()> {
+        let links = Links::new(
+            Link::parse("https://example.org", "한글")
+                .into_iter()
+                .collect(),
+        );
+        for columns in 0..4 {
+            for rows in 0..3 {
+                let mut out = Vec::new();
+                links.draw(&mut out, columns, rows)?;
+                if rows > 0 && columns > 0 {
+                    assert!(String::from_utf8_lossy(&out).contains("\x1b[7m"));
+                }
+            }
+        }
+        assert_eq!(fit("한글", 3), "한…");
+        assert_eq!(fit("한글", 1), "…");
+        Ok(())
+    }
+}

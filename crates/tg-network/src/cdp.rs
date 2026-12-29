@@ -4,7 +4,7 @@
 //! endpoint (for example the browser endpoint reported by Chrome) and can cancel an in-flight
 //! operation by dropping its future or retire the transport explicitly with [`CdpSession::close`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
@@ -31,6 +31,9 @@ const HARD_MAX_PENDING_RESPONSES: usize = 4096;
 const HARD_MAX_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 const HARD_MAX_ACCESSIBILITY_NODES: usize = 100_000;
 const HARD_MAX_ACCESSIBILITY_DEPTH: usize = 1_024;
+const MAX_PAGE_TARGETS: usize = 1024;
+const MAX_TARGET_ID_BYTES: usize = 1024;
+const MAX_PAGE_TITLE_BYTES: usize = 4096;
 const MAX_INPUT_COORDINATE: f64 = 10_000_000.0;
 const MAX_MOUSE_DELTA: f64 = 1_000_000.0;
 const MAX_DEVICE_DIMENSION: u32 = 100_000;
@@ -114,6 +117,15 @@ pub struct CdpProtocolError {
     pub code: i64,
     pub message: String,
     pub data: Option<Value>,
+}
+
+/// A top-level browser page. Titles and URLs originate from the page and must
+/// be treated as untrusted text by presentation code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageTarget {
+    pub target_id: String,
+    pub title: String,
+    pub url: String,
 }
 
 /// The result returned by `Page.navigate`.
@@ -752,6 +764,34 @@ impl CdpSession {
         self.events.pop_front()
     }
 
+    /// After Page.stopScreencast has returned, discard only frames from the
+    /// retired feed. Preserve navigation, lifecycle and other targets' events.
+    pub fn discard_stopped_frames(&mut self, session_id: &str) {
+        self.events.retain(|e| {
+            e.session_id.as_deref() != Some(session_id) || e.method != "Page.screencastFrame"
+        });
+    }
+
+    /// Consume the oldest queued event or receive the next event on any session.
+    /// No request is sent. Cancelling the wait leaves the socket, buffered events
+    /// and any replies already read available for the next operation.
+    pub async fn receive_event(&mut self) -> Result<CdpEvent, CdpError> {
+        if let Some(event) = self.next_event() {
+            return Ok(event);
+        }
+        let deadline = self.deadline();
+        loop {
+            match self.receive_incoming(deadline).await? {
+                Incoming::Event(event) => return Ok(event),
+                incoming @ (Incoming::Reply(_) | Incoming::Protocol(_)) => {
+                    let (id, response) =
+                        incoming.into_response().ok_or(CdpError::MalformedMessage)?;
+                    self.push_response(id, response)?;
+                }
+            }
+        }
+    }
+
     /// Waits for one top-level event while retaining all nonmatching events and responses.
     pub async fn wait_for_event(&mut self, method: &str) -> Result<CdpEvent, CdpError> {
         self.wait_for_event_in_session(None, method).await
@@ -853,27 +893,81 @@ impl CdpSession {
         Ok(CdpTargetSession {
             connection: self,
             session_id,
+            target_id: None,
         })
     }
 
-    /// Attaches to the preferred first page target without requiring a `/json/list` request.
-    pub async fn attach_first_page(&mut self) -> Result<CdpTargetSession<'_>, CdpError> {
-        let targets = self
-            .send("Target.getTargets", Value::Object(Map::new()))
+    /// List currently open pages, including popups. Query the browser each time
+    /// so a page closed by script disappears without a persistent event subscription.
+    pub async fn page_targets(&mut self) -> Result<Vec<PageTarget>, CdpError> {
+        let reply = self.send("Target.getTargets", json!({})).await?;
+        parse_page_targets(&reply.result, self.limits.max_message_bytes)
+    }
+
+    /// Create a blank page in the current browser context.
+    pub async fn create_page(&mut self) -> Result<String, CdpError> {
+        let reply = self
+            .send("Target.createTarget", json!({"url": "about:blank"}))
             .await?;
-        let target_id = select_first_page_target(&targets.result)?;
+        target_id(&reply.result, self.limits.max_message_bytes)
+    }
+
+    /// Prefer the browser's initial blank page to any pre-existing content.
+    pub async fn attach_first_page(&mut self) -> Result<CdpTargetSession<'_>, CdpError> {
+        let pages = self.page_targets().await?;
+        self.attach_page(first_page_id(&pages)?).await
+    }
+
+    /// Attach to one page over the existing browser connection. Keep the target
+    /// identifier separate from the session identifier used for page commands.
+    pub async fn attach_page(&mut self, target_id: &str) -> Result<CdpTargetSession<'_>, CdpError> {
+        validate_target_id(target_id, self.limits.max_message_bytes)?;
         let attached = self
             .send(
                 "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
+                json!({
+                    "targetId": target_id, "flatten": true
+                }),
             )
             .await?;
-        let session_id = required_string(&attached.result, "sessionId")?.to_owned();
-        validate_session_id(&session_id, self.limits.max_message_bytes)?;
+        let session_id = required_bounded_response_string(
+            &attached.result,
+            "sessionId",
+            self.limits.max_message_bytes,
+        )?;
         Ok(CdpTargetSession {
             connection: self,
             session_id,
+            target_id: Some(target_id.to_owned()),
         })
+    }
+
+    pub async fn activate_page(&mut self, target_id: &str) -> Result<(), CdpError> {
+        validate_target_id(target_id, self.limits.max_message_bytes)?;
+        self.send("Target.activateTarget", json!({"targetId": target_id}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn close_page(&mut self, target_id: &str) -> Result<(), CdpError> {
+        validate_target_id(target_id, self.limits.max_message_bytes)?;
+        let reply = self
+            .send("Target.closeTarget", json!({"targetId": target_id}))
+            .await?;
+        if reply.result.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(CdpError::InvalidResponse("success"));
+        }
+        Ok(())
+    }
+
+    /// Detach a single page session, keeping other tabs and the browser alive.
+    pub async fn detach_page(&mut self, session_id: &str) -> Result<(), CdpError> {
+        validate_session_id(session_id, self.limits.max_message_bytes)?;
+        self.send("Target.detachFromTarget", json!({"sessionId": session_id}))
+            .await?;
+        self.events
+            .retain(|event| event.session_id.as_deref() != Some(session_id));
+        Ok(())
     }
 
     async fn send_for_session(
@@ -1016,7 +1110,7 @@ impl CdpSession {
         loop {
             let message = self.receive_message(deadline).await?;
             match message {
-                Message::Text(text) => match self.parse_incoming(text.to_string()) {
+                Message::Text(text) => match self.parse_incoming(text.as_str()) {
                     Ok(incoming) => return Ok(incoming),
                     Err(error) => {
                         self.invalidate_transport();
@@ -1062,12 +1156,13 @@ impl CdpSession {
         }
     }
 
-    fn parse_incoming(&self, text: String) -> Result<Incoming, CdpError> {
+    fn parse_incoming(&self, text: &str) -> Result<Incoming, CdpError> {
         if text.len() > self.limits.max_message_bytes {
             return Err(CdpError::MessageTooLarge);
         }
-        let value: Value = serde_json::from_str(&text).map_err(|_| CdpError::MalformedMessage)?;
-        let object = value.as_object().ok_or(CdpError::MalformedMessage)?;
+        let mut value: Value =
+            serde_json::from_str(text).map_err(|_| CdpError::MalformedMessage)?;
+        let object = value.as_object_mut().ok_or(CdpError::MalformedMessage)?;
         let session_id = optional_string(object, "sessionId", self.limits.max_message_bytes)?;
         if let Some(id) = object.get("id") {
             if object.contains_key("method") {
@@ -1077,13 +1172,13 @@ impl CdpSession {
                 .as_u64()
                 .filter(|id| *id > 0)
                 .ok_or(CdpError::MalformedMessage)?;
-            let result = object.get("result");
+            let result = object.remove("result");
             let error = object.get("error");
             return match (result, error) {
                 (Some(result), None) => Ok(Incoming::Reply(CdpReply {
                     id,
                     session_id,
-                    result: result.clone(),
+                    result,
                 })),
                 (None, Some(error)) => Ok(Incoming::Protocol(parse_protocol_error(
                     id, session_id, error,
@@ -1099,7 +1194,7 @@ impl CdpSession {
         Ok(Incoming::Event(CdpEvent {
             method: method.to_owned(),
             session_id,
-            params: object.get("params").cloned().unwrap_or(Value::Null),
+            params: object.remove("params").unwrap_or(Value::Null),
         }))
     }
 
@@ -1229,7 +1324,7 @@ impl CdpSession {
         &mut self,
         session_id: Option<&str>,
     ) -> Result<CdpScreenshot, CdpError> {
-        let reply = self
+        let mut reply = self
             .send_optional_session(
                 session_id,
                 "Page.captureScreenshot",
@@ -1238,9 +1333,10 @@ impl CdpSession {
             .await?;
         let data = required_string(&reply.result, "data")?;
         validate_text(data, self.limits.max_message_bytes)?;
-        Ok(CdpScreenshot {
-            data: data.to_owned(),
-        })
+        let Value::String(data) = reply.result["data"].take() else {
+            return Err(CdpError::InvalidResponse("data"));
+        };
+        Ok(CdpScreenshot { data })
     }
 
     async fn runtime_evaluate_for(
@@ -1377,6 +1473,22 @@ impl CdpSession {
         session_id: Option<&str>,
         delta: i32,
     ) -> Result<(), CdpError> {
+        if self
+            .try_navigate_history_delta_for(session_id, delta, false)
+            .await?
+        {
+            Ok(())
+        } else {
+            Err(CdpError::InvalidInput)
+        }
+    }
+
+    async fn try_navigate_history_delta_for(
+        &mut self,
+        session_id: Option<&str>,
+        delta: i32,
+        skip_initial_blank: bool,
+    ) -> Result<bool, CdpError> {
         if delta == 0 {
             return Err(CdpError::InvalidInput);
         }
@@ -1397,13 +1509,24 @@ impl CdpSession {
             .get("entries")
             .and_then(Value::as_array)
             .ok_or(CdpError::InvalidResponse("entries"))?;
+        if !usize::try_from(current_index).is_ok_and(|index| index < entries.len()) {
+            return Err(CdpError::InvalidResponse("currentIndex"));
+        }
         let target_index = current_index
             .checked_add(i64::from(delta))
             .ok_or(CdpError::InvalidInput)?;
-        let entry = usize::try_from(target_index)
+        let Some(entry) = usize::try_from(target_index)
             .ok()
             .and_then(|index| entries.get(index))
-            .ok_or(CdpError::InvalidInput)?;
+        else {
+            return Ok(false);
+        };
+        if skip_initial_blank
+            && target_index == 0
+            && entry.get("url").and_then(Value::as_str) == Some("about:blank")
+        {
+            return Ok(false);
+        }
         let entry_id = entry
             .get("id")
             .and_then(Value::as_i64)
@@ -1414,7 +1537,7 @@ impl CdpSession {
             json!({ "entryId": entry_id }),
         )
         .await
-        .map(|_| ())
+        .map(|_| true)
     }
 
     async fn send_optional_session(
@@ -1434,6 +1557,7 @@ impl CdpSession {
 pub struct CdpTargetSession<'connection> {
     connection: &'connection mut CdpSession,
     session_id: String,
+    target_id: Option<String>,
 }
 
 impl fmt::Debug for CdpTargetSession<'_> {
@@ -1446,6 +1570,13 @@ impl fmt::Debug for CdpTargetSession<'_> {
 }
 
 impl CdpTargetSession<'_> {
+    /// The page ID returned by attach_page or attach_first_page. A borrowed
+    /// session reconstructed from a session ID alone has no target metadata.
+    #[must_use]
+    pub fn target_id(&self) -> Option<&str> {
+        self.target_id.as_deref()
+    }
+
     #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
@@ -1577,7 +1708,47 @@ impl CdpTargetSession<'_> {
             .navigate_history_delta_for(Some(&self.session_id), delta)
             .await
     }
+
+    /// Returns false at a history boundary, including the initial blank tab.
+    /// Acceptance of the command does not imply that the destination has loaded.
+    pub async fn try_navigate_history_delta(&mut self, delta: i32) -> Result<bool, CdpError> {
+        self.connection
+            .try_navigate_history_delta_for(Some(&self.session_id), delta, true)
+            .await
+    }
+
+    /// Keep printable keys on the page when a text editor has focus. Only the
+    /// boolean result crosses the protocol boundary, never field contents.
+    pub async fn focused_editable(&mut self) -> Result<bool, CdpError> {
+        let evaluation = self.runtime_evaluate(FOCUSED_EDITABLE, true).await?;
+        if evaluation.exception_details.is_some() {
+            return Err(CdpError::InvalidResponse("editable focus"));
+        }
+        evaluation
+            .result
+            .get("value")
+            .and_then(Value::as_bool)
+            .ok_or(CdpError::InvalidResponse("editable focus"))
+    }
 }
+
+// An inaccessible frame may contain a focused editor. Preserve typing there.
+const FOCUSED_EDITABLE: &str = r#"(() => {
+    let element = document.activeElement;
+    for (let depth = 0; element && depth < 64; depth++) {
+        if (element.shadowRoot?.activeElement) {
+            element = element.shadowRoot.activeElement;
+        } else if (element.localName === 'iframe' || element.localName === 'frame') {
+            const inner = element.contentDocument;
+            if (!inner) return true;
+            element = inner.activeElement;
+        } else {
+            return element.isContentEditable === true ||
+                element.matches('textarea, input, [role="textbox"], [role="searchbox"]');
+        }
+    }
+    return element !== null;
+})()"#;
 
 async fn open_socket(endpoint: &str, limits: &CdpLimits) -> Result<Socket, CdpError> {
     let config = WebSocketConfig::default()
@@ -1805,32 +1976,67 @@ fn optional_accessibility_value(
     }
 }
 
-fn select_first_page_target(result: &Value) -> Result<String, CdpError> {
+fn first_page_id(pages: &[PageTarget]) -> Result<&str, CdpError> {
+    pages
+        .iter()
+        .find(|page| page.url == "about:blank")
+        .or_else(|| pages.first())
+        .map(|page| page.target_id.as_str())
+        .ok_or(CdpError::InvalidResponse("page target"))
+}
+
+fn validate_target_id(id: &str, max_bytes: usize) -> Result<(), CdpError> {
+    if id.is_empty()
+        || id.len() > max_bytes.min(MAX_TARGET_ID_BYTES)
+        || id.chars().any(char::is_control)
+    {
+        return Err(CdpError::InvalidInput);
+    }
+    Ok(())
+}
+
+fn target_id(result: &Value, max_bytes: usize) -> Result<String, CdpError> {
+    let id = required_string(result, "targetId")?;
+    validate_target_id(id, max_bytes).map_err(|_| CdpError::InvalidResponse("targetId"))?;
+    Ok(id.to_owned())
+}
+
+fn parse_page_targets(result: &Value, max_bytes: usize) -> Result<Vec<PageTarget>, CdpError> {
     let targets = result
         .get("targetInfos")
         .and_then(Value::as_array)
         .ok_or(CdpError::InvalidResponse("targetInfos"))?;
-    let mut first_page = None;
+    let mut ids = BTreeSet::new();
+    let mut pages = Vec::new();
     for target in targets {
         let object = target
             .as_object()
             .ok_or(CdpError::InvalidResponse("targetInfos"))?;
-        if object.get("type").and_then(Value::as_str) != Some("page") {
+        if object.get("type").and_then(Value::as_str) != Some("page")
+            || object.get("subtype").and_then(Value::as_str) == Some("prerender")
+        {
             continue;
         }
-        let target_id = object
-            .get("targetId")
+        let id = target_id(target, max_bytes)?;
+        if pages.len() >= MAX_PAGE_TARGETS || !ids.insert(id.clone()) {
+            return Err(CdpError::InvalidResponse("targetInfos"));
+        }
+        let title = object
+            .get("title")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or(CdpError::InvalidResponse("targetId"))?;
-        if object.get("url").and_then(Value::as_str) == Some("about:blank") {
-            return Ok(target_id.to_owned());
-        }
-        if first_page.is_none() {
-            first_page = Some(target_id.to_owned());
-        }
+            .unwrap_or_default();
+        let title = &title[..title.floor_char_boundary(MAX_PAGE_TITLE_BYTES)];
+        let url = object
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        pages.push(PageTarget {
+            target_id: id,
+            title: title.chars().filter(|ch| !ch.is_control()).collect(),
+            url: url.to_owned(),
+        });
     }
-    first_page.ok_or(CdpError::InvalidResponse("page target"))
+    Ok(pages)
 }
 
 fn map_socket_error(error: TungsteniteError) -> CdpError {
@@ -1867,8 +2073,8 @@ mod tests {
 
     use super::{
         CdpAccessibilityTree, CdpAccessibilityValue, CdpBrowserVersion, CdpError, CdpLimits,
-        CdpSession, checked_dom_node_id, parse_protocol_error, required_bounded_document_string,
-        required_dom_node_id, select_first_page_target, validate_endpoint, validate_method,
+        CdpSession, checked_dom_node_id, parse_page_targets, parse_protocol_error,
+        required_bounded_document_string, required_dom_node_id, validate_endpoint, validate_method,
         validate_session_id, validate_text,
     };
 
@@ -1948,6 +2154,174 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn receive_event_preserves_queued_order_and_late_replies_across_cancellation()
+    -> TestResult {
+        let (release, proceed) = tokio::sync::oneshot::channel();
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            let request = receive_json(&mut socket).await?;
+            let event = json!({"method": "Page.loadEventFired", "sessionId": "a", "params": {"timestamp": 1.0}});
+            let reply = json!({"id": request_id(&request)?, "result": {}});
+            for frame in [event, reply] {
+                socket.send(Message::Text(frame.to_string().into())).await?;
+            }
+            let next = receive_json(&mut socket).await?;
+            let late = json!({"id": request_id(&next)?, "result": {"sessionId":"late"}});
+            socket.send(Message::Text(late.to_string().into())).await?;
+            proceed.await?;
+            let event = json!({"method": "Page.screencastFrame", "sessionId": "b", "params": {}});
+            socket.send(Message::Text(event.to_string().into())).await?;
+            Ok(())
+        }).await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        session.send("Page.enable", json!({})).await?;
+        assert_eq!(
+            session.receive_event().await?.session_id.as_deref(),
+            Some("a")
+        );
+        let id = session.allocate_request_id()?;
+        session
+            .send_text(
+                json!({"id": id, "method": "Target.attachToTarget"}).to_string(),
+                session.deadline(),
+            )
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), session.receive_event())
+                .await
+                .is_err()
+        );
+        release
+            .send(())
+            .map_err(|_| io::Error::other("mock stopped"))?;
+        let event = session.receive_event().await?;
+        assert_eq!(event.session_id.as_deref(), Some("b"));
+        assert_eq!(event.method, "Page.screencastFrame");
+        let reply = session.wait_for_response(id, session.deadline()).await?;
+        assert_eq!(reply.result["sessionId"], "late");
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_lifecycle_keeps_other_sessions_and_queued_events_intact() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            let expected = [
+                ("Target.createTarget", json!({"url":"about:blank"}), json!({"targetId":"b"})),
+                ("Target.attachToTarget", json!({"targetId":"b","flatten":true}), json!({"sessionId":"sb"})),
+                ("Target.activateTarget", json!({"targetId":"b"}), json!({})),
+                ("Target.detachFromTarget", json!({"sessionId":"sb"}), json!({})),
+                ("Target.closeTarget", json!({"targetId":"b"}), json!({"success":true})),
+                ("Target.getTargets", json!({}), json!({"targetInfos":[{"type":"page","targetId":"a","title":"First","url":"about:blank"}]})),
+            ];
+            for (method, params, result) in expected {
+                let request = receive_json(&mut socket).await?;
+                assert_eq!(request["method"], method);
+                assert_eq!(request["params"], params);
+                assert!(request.get("sessionId").is_none());
+                if method == "Target.detachFromTarget" {
+                    for id in ["sa", "sb"] {
+                        let event = json!({"method":"Page.loadEventFired", "sessionId":id, "params":{"timestamp":1.0}});
+                        socket.send(Message::Text(event.to_string().into())).await?;
+                    }
+                }
+                let reply = json!({"id":request_id(&request)?, "result":result});
+                socket.send(Message::Text(reply.to_string().into())).await?;
+            }
+            Ok(())
+        }).await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        assert!(session.activate_page("").await.is_err());
+        let page = session.create_page().await?;
+        let attached = session.attach_page(&page).await?;
+        assert_eq!(attached.target_id(), Some("b"));
+        let session_id = attached.session_id().to_owned();
+        session.activate_page(&page).await?;
+        session.detach_page(&session_id).await?;
+        session.close_page(&page).await?;
+        assert_eq!(session.page_targets().await?[0].target_id, "a");
+        assert_eq!(session.queued_event_count(), 1);
+        session.session("sa")?.wait_for_load().await?;
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn target_history_skips_initial_blank_and_stops_at_boundaries() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            for (current, expected_entry) in [(1, None), (2, Some(20)), (1, Some(30)), (2, None)] {
+                let request = receive_json(&mut socket).await?;
+                assert_eq!(request["method"], "Page.getNavigationHistory");
+                assert_eq!(request["sessionId"], "target");
+                let reply = json!({
+                    "id": request_id(&request)?,
+                    "result": {
+                        "currentIndex": current,
+                        "entries": [
+                            {"id": 10, "url": "about:blank"},
+                            {"id": 20, "url": "https://example.com/"},
+                            {"id": 30, "url": "https://example.com/#part"}
+                        ]
+                    }
+                });
+                socket.send(Message::Text(reply.to_string().into())).await?;
+                if let Some(expected_entry) = expected_entry {
+                    let navigate = receive_json(&mut socket).await?;
+                    assert_eq!(navigate["method"], "Page.navigateToHistoryEntry");
+                    assert_eq!(navigate["sessionId"], "target");
+                    assert_eq!(navigate["params"]["entryId"], expected_entry);
+                    let reply = json!({"id": request_id(&navigate)?, "result": {}});
+                    socket.send(Message::Text(reply.to_string().into())).await?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        let mut target = session.session("target")?;
+        assert!(!target.try_navigate_history_delta(-1).await?);
+        assert!(target.try_navigate_history_delta(-1).await?);
+        assert!(target.try_navigate_history_delta(1).await?);
+        assert!(!target.try_navigate_history_delta(1).await?);
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn target_editable_focus_requires_a_boolean_without_exception() -> TestResult {
+        let (endpoint, server) = start_mock(|mut socket| async move {
+            for result in [
+                json!({"result": {"type":"boolean", "value": true}}),
+                json!({"result": {"type":"boolean", "value": false}}),
+                json!({"result": {"type":"string", "value": "true"}}),
+                json!({"result": {"type":"boolean", "value": false}, "exceptionDetails": {}}),
+            ] {
+                let request = receive_json(&mut socket).await?;
+                assert_eq!(request["method"], "Runtime.evaluate");
+                assert_eq!(request["sessionId"], "target");
+                assert_eq!(request["params"]["returnByValue"], true);
+                let reply = json!({"id": request_id(&request)?, "result": result});
+                socket.send(Message::Text(reply.to_string().into())).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
+        let mut target = session.session("target")?;
+        assert!(target.focused_editable().await?);
+        assert!(!target.focused_editable().await?);
+        assert!(matches!(
+            target.focused_editable().await,
+            Err(CdpError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            target.focused_editable().await,
+            Err(CdpError::InvalidResponse(_))
+        ));
+        server.await??;
+        Ok(())
     }
 
     #[tokio::test]
@@ -2649,6 +3023,7 @@ mod tests {
         let mut session = CdpSession::connect(endpoint, CdpLimits::default()).await?;
         let mut target = session.attach_first_page().await?;
         assert_eq!(target.session_id(), "target-session");
+        assert_eq!(target.target_id(), Some("blank"));
         target.page_enable().await?;
         target.accessibility_enable().await?;
         assert_eq!(target.accessibility_tree().await?.nodes[1].role, "button");
@@ -2697,37 +3072,34 @@ mod tests {
     }
 
     #[test]
-    fn select_first_page_target_prefers_blank_page() -> TestResult {
-        let result = json!({
-            "targetInfos": [
-                { "type": "page", "targetId": "p1", "url": "https://example.com" },
-                { "type": "page", "targetId": "p2", "url": "about:blank" },
-                { "type": "background_page", "targetId": "b1", "url": "about:blank" }
-            ]
-        });
-        let target_id = select_first_page_target(&result)?;
-        assert_eq!(target_id, "p2");
+    fn page_list_excludes_non_pages_and_prerendered_documents() -> TestResult {
+        let result = json!({"targetInfos": [
+            {"type": "page", "targetId": "p1", "url": "https://example.com", "title": "한글\u{1b}"},
+            {"type": "page", "targetId": "p2", "subtype": "prerender"},
+            {"type": "service_worker", "targetId": "worker"},
+            {"type": "page", "targetId": "p3", "openerId": "p1", "url": "about:blank"}
+        ]});
+        let pages = parse_page_targets(&result, 4096)?;
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].title, "한글");
+        assert_eq!(pages[0].url, "https://example.com");
+        assert_eq!(pages[1].target_id, "p3");
+        assert_eq!(super::first_page_id(&pages)?, "p3");
+        assert_eq!(super::first_page_id(&pages[..1])?, "p1");
+        assert!(super::first_page_id(&[]).is_err());
         Ok(())
     }
 
     #[test]
-    fn select_first_page_target_falls_back_to_first_page() -> TestResult {
-        let result = json!({
-            "targetInfos": [
-                { "type": "service_worker", "targetId": "sw1", "url": "https://example.com" },
-                { "type": "page", "targetId": "p1", "url": "https://example.com" }
-            ]
-        });
-        let target_id = select_first_page_target(&result)?;
-        assert_eq!(target_id, "p1");
-        Ok(())
-    }
-
-    #[test]
-    fn select_first_page_target_rejects_no_page() -> TestResult {
-        let result = json!({ "targetInfos": [ { "type": "other", "targetId": "x", "url": "about:blank" } ] });
-        assert!(select_first_page_target(&result).is_err());
-        Ok(())
+    fn page_list_rejects_duplicate_or_malformed_ids() {
+        for ids in [["p", "p"], ["p", ""], ["p", "p\n"]] {
+            let result = json!({"targetInfos": [
+                {"type": "page", "targetId": ids[0]},
+                {"type": "page", "targetId": ids[1]}
+            ]});
+            assert!(parse_page_targets(&result, 4096).is_err());
+        }
+        assert!(parse_page_targets(&json!({}), 4096).is_err());
     }
 
     #[test]

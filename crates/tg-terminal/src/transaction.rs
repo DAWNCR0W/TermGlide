@@ -1061,11 +1061,11 @@ fn bounded_surface_bytes(
 }
 
 pub(crate) fn degrade_surface_for_capabilities(
-    source: &Surface,
+    source: Surface,
     capabilities: TerminalCapabilities,
     control: &TerminalTransactionControl<'_>,
 ) -> Result<Surface, TerminalTransactionError> {
-    degrade_surface(
+    degrade_owned_surface(
         source,
         TerminalColorMode::from_capabilities(capabilities),
         control,
@@ -1077,7 +1077,14 @@ fn degrade_surface(
     color_mode: TerminalColorMode,
     control: &TerminalTransactionControl<'_>,
 ) -> Result<Surface, TerminalTransactionError> {
-    let mut surface = source.clone();
+    degrade_owned_surface(source.clone(), color_mode, control)
+}
+
+fn degrade_owned_surface(
+    mut surface: Surface,
+    color_mode: TerminalColorMode,
+    control: &TerminalTransactionControl<'_>,
+) -> Result<Surface, TerminalTransactionError> {
     for (index, cell) in surface.cells.iter_mut().enumerate() {
         if index.is_multiple_of(CHECKPOINT_INTERVAL) {
             control.checkpoint()?;

@@ -1,0 +1,499 @@
+//! The tab bar and command palette share terminal-width and title handling.
+
+use std::io::{self, Write};
+
+use tg_terminal::{InputEvent, KeyCode, KeyEventKind, MouseButton};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::address_bar::{AddressBar, Edit};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Command {
+    Switch(usize),
+    New,
+    Close,
+    Next,
+    Previous,
+    Reopen,
+    Address,
+    Reader,
+    Links,
+    Back,
+    Forward,
+    Reload,
+    ZoomIn,
+    ZoomOut,
+    Help,
+    Quit,
+}
+
+fn clean(text: &str) -> String {
+    let text = &text[..text.floor_char_boundary(1024)];
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' |
+                    '\u{2066}'..='\u{206f}' | '\u{feff}'
+                )
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut left = width - 1;
+    let mut end = 0;
+    for g in text.graphemes(true) {
+        if g.width() > left {
+            break;
+        }
+        left -= g.width();
+        end += g.len();
+    }
+    format!("{}…", &text[..end])
+}
+
+fn prompt(text: &str, width: usize) -> String {
+    let query = clean(text);
+    if query.is_empty() {
+        return fit("/ Search tabs & commands", width);
+    }
+    if width < 4 {
+        return fit(&query, width);
+    }
+    if query.width() <= width - 2 {
+        return format!("/ {query}");
+    }
+    let mut left = width - 3;
+    let mut start = query.len();
+    for (offset, cluster) in query.grapheme_indices(true).rev() {
+        if cluster.width() > left {
+            break;
+        }
+        left -= cluster.width();
+        start = offset;
+    }
+    format!("/ …{}", &query[start..])
+}
+
+struct Segment {
+    command: Command,
+    text: String,
+}
+
+// The same allocation drives both drawing and mouse hit tests. Keep a window
+// around the active tab, then distribute the spare cells among visible titles.
+fn layout(titles: &[String], active: usize, cols: u16) -> Vec<Segment> {
+    let width = usize::from(cols);
+    if width == 0 || active >= titles.len() {
+        return Vec::new();
+    }
+    let buttons = if width >= 14 {
+        7
+    } else if width >= 6 {
+        3
+    } else {
+        0
+    };
+    let available = width - buttons;
+    let count = (available / 12).max(1).min(titles.len());
+    let start = active.saturating_sub(count / 2).min(titles.len() - count);
+    let mut segments = Vec::with_capacity(count + 2);
+    for (offset, title) in titles[start..start + count].iter().enumerate() {
+        let index = start + offset;
+        let room = (available / count + usize::from(offset < available % count)).min(28);
+        let number = (index + 1).to_string();
+        let prefix = if room > number.len() + 2 {
+            format!(" {number} ")
+        } else {
+            fit(&number, room)
+        };
+        let label = fit(&clean(title), room - prefix.width());
+        let padding = room - prefix.width() - label.width();
+        segments.push(Segment {
+            command: Command::Switch(index),
+            text: format!("{prefix}{label}{}", " ".repeat(padding)),
+        });
+    }
+    if buttons == 7 {
+        segments.push(Segment {
+            command: Command::Close,
+            text: " [x]".into(),
+        });
+    }
+    if buttons > 0 {
+        segments.push(Segment {
+            command: Command::New,
+            text: "[+]".into(),
+        });
+    }
+    segments
+}
+
+pub(super) fn strip(
+    out: &mut Vec<u8>,
+    titles: &[String],
+    active: usize,
+    cols: u16,
+    row: u16,
+) -> io::Result<()> {
+    if row == 0 || cols == 0 {
+        return Ok(());
+    }
+    write!(out, "\x1b[{row};1H\x1b[0m\x1b[2K")?;
+    for segment in layout(titles, active, cols) {
+        let style = if segment.command == Command::Switch(active) {
+            "\x1b[1;7m"
+        } else {
+            "\x1b[0m"
+        };
+        write!(out, "{style}{}", segment.text)?;
+    }
+    out.write_all(b"\x1b[0m")
+}
+
+pub(super) fn hit(titles: &[String], active: usize, cols: u16, column: u16) -> Option<Command> {
+    let mut position = usize::from(column);
+    for segment in layout(titles, active, cols) {
+        if position < segment.text.width() {
+            return Some(segment.command);
+        }
+        position -= segment.text.width();
+    }
+    None
+}
+
+pub(super) enum PaletteAction {
+    Ignore,
+    Redraw,
+    Cancel,
+    Run(Command),
+}
+
+struct Item {
+    command: Command,
+    title: String,
+    hint: String,
+    search: String,
+}
+
+impl Item {
+    fn new(command: Command, title: String, hint: String, keywords: &str) -> Self {
+        let search = format!("{title} {hint} {keywords}").to_lowercase();
+        Self {
+            command,
+            title,
+            hint,
+            search,
+        }
+    }
+}
+
+pub(super) struct Palette {
+    items: Vec<Item>,
+    visible: Vec<usize>,
+    selected: usize,
+    query: AddressBar,
+}
+
+impl Palette {
+    pub(super) fn new(titles: &[String], active: usize, can_reopen: bool) -> Self {
+        use Command::*;
+        let mut items = Vec::new();
+        for (index, title) in titles.iter().enumerate() {
+            let marker = if index == active { " *" } else { "" };
+            let hint = if index < 9 {
+                format!("Alt+{}", index + 1)
+            } else {
+                String::new()
+            };
+            items.push(Item::new(
+                Switch(index),
+                format!("Tab {}  {}{marker}", index + 1, clean(title)),
+                hint,
+                "탭 전환",
+            ));
+        }
+        for (command, title, hint, keywords) in [
+            (New, "New tab", "Ctrl+T", "새 탭 열기"),
+            (Close, "Close tab", "Ctrl+W", "탭 닫기"),
+            (Next, "Next tab", "Ctrl+N", "다음 탭"),
+            (Previous, "Previous tab", "Ctrl+P", "이전 탭"),
+            (Reopen, "Reopen closed tab", "Alt+U", "닫은 탭 복원"),
+            (Address, "Open address", "Ctrl+L", "주소 검색"),
+            (Reader, "Read page", "F2", "읽기 본문"),
+            (Links, "Browse links", "F3", "링크"),
+            (Back, "Go back", "[", "뒤로"),
+            (Forward, "Go forward", "]", "앞으로"),
+            (Reload, "Reload", "Ctrl+R", "새로고침"),
+            (ZoomIn, "Zoom in", "+", "확대"),
+            (ZoomOut, "Zoom out", "-", "축소"),
+            (Help, "Show shortcuts", "F1", "도움말 단축키"),
+            (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
+        ] {
+            if command != Reopen || can_reopen {
+                items.push(Item::new(command, title.into(), hint.into(), keywords));
+            }
+        }
+        Self {
+            visible: (0..items.len()).collect(),
+            selected: active.min(titles.len().saturating_sub(1)),
+            items,
+            query: AddressBar::default(),
+        }
+    }
+
+    fn filter(&mut self) {
+        let query = clean(self.query.text()).to_lowercase();
+        self.visible.clear();
+        for (index, item) in self.items.iter().enumerate() {
+            if query
+                .split_whitespace()
+                .all(|word| item.search.contains(word))
+            {
+                self.visible.push(index);
+            }
+        }
+        self.selected = 0;
+    }
+
+    fn first(&self, rows: u16) -> usize {
+        let page = usize::from(rows.saturating_sub(1)).max(1);
+        self.selected
+            .saturating_sub(page / 2)
+            .min(self.visible.len().saturating_sub(page))
+    }
+
+    pub(super) fn input(&mut self, input: &InputEvent, rows: u16) -> PaletteAction {
+        let extra = match input {
+            InputEvent::Paste(text) => text.len(),
+            InputEvent::Key {
+                code: KeyCode::Character(ch),
+                modifiers,
+                ..
+            } if !modifiers.contains(tg_terminal::Modifiers::CONTROL) => ch.len_utf8(),
+            _ => 0,
+        };
+        if extra > 256usize.saturating_sub(self.query.text().len()) {
+            return PaletteAction::Ignore;
+        }
+        let page = usize::from(rows.saturating_sub(1)).max(1);
+        let last = self.visible.len().saturating_sub(1);
+        let next = match input {
+            InputEvent::Key {
+                kind: KeyEventKind::Release,
+                ..
+            } => return PaletteAction::Ignore,
+            InputEvent::Key {
+                code: KeyCode::Down,
+                ..
+            }
+            | InputEvent::Mouse {
+                button: MouseButton::WheelDown,
+                ..
+            } => self.selected + 1,
+            InputEvent::Key {
+                code: KeyCode::Up, ..
+            }
+            | InputEvent::Mouse {
+                button: MouseButton::WheelUp,
+                ..
+            } => self.selected.saturating_sub(1),
+            InputEvent::Key {
+                code: KeyCode::PageDown,
+                ..
+            } => self.selected + page,
+            InputEvent::Key {
+                code: KeyCode::PageUp,
+                ..
+            } => self.selected.saturating_sub(page),
+            InputEvent::Mouse {
+                button: MouseButton::Left,
+                pressed: true,
+                row,
+                ..
+            } if *row > 0 && *row < rows => {
+                let position = self.first(rows) + usize::from(*row) - 1;
+                return self
+                    .visible
+                    .get(position)
+                    .map_or(PaletteAction::Ignore, |&index| {
+                        PaletteAction::Run(self.items[index].command)
+                    });
+            }
+            _ => {
+                return match self.query.edit(input) {
+                    Edit::Cancel => PaletteAction::Cancel,
+                    Edit::Submit => self
+                        .visible
+                        .get(self.selected)
+                        .map_or(PaletteAction::Ignore, |&index| {
+                            PaletteAction::Run(self.items[index].command)
+                        }),
+                    Edit::Redraw => {
+                        self.filter();
+                        PaletteAction::Redraw
+                    }
+                    Edit::None => PaletteAction::Ignore,
+                };
+            }
+        };
+        self.selected = next.min(last);
+        PaletteAction::Redraw
+    }
+
+    pub(super) fn draw(&self, out: &mut Vec<u8>, cols: u16, rows: u16) -> io::Result<()> {
+        let width = usize::from(cols);
+        let first = self.first(rows);
+        for row in 0..rows {
+            write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
+            if row == 0 {
+                write!(out, "\x1b[1m{}\x1b[0m", prompt(self.query.text(), width))?;
+                continue;
+            }
+            let position = first + usize::from(row) - 1;
+            let Some(&index) = self.visible.get(position) else {
+                if position == 0 {
+                    write!(out, "{}", fit("No matches", width))?;
+                }
+                continue;
+            };
+            let item = &self.items[index];
+            let hint = if width >= 30 && !item.hint.is_empty() {
+                &item.hint
+            } else {
+                ""
+            };
+            let title = fit(
+                &format!("  {}", item.title),
+                width - hint.len() - usize::from(!hint.is_empty()) * 2,
+            );
+            let padding = width - title.width() - hint.len();
+            let style = if position == self.selected {
+                "\x1b[7m"
+            } else {
+                ""
+            };
+            write!(out, "{style}{title}{}{hint}\x1b[0m", " ".repeat(padding))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tg_terminal::Modifiers;
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key {
+            code,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Press,
+            shifted_key: None,
+            base_layout_key: None,
+            text: None,
+        }
+    }
+
+    #[test]
+    fn strip_and_mouse_agree_on_every_column() -> io::Result<()> {
+        let titles = vec!["한글 🚲".to_owned(); 16];
+        for cols in 1..=120 {
+            let segments = layout(&titles, 14, cols);
+            let mut x = 0;
+            for segment in segments {
+                for _ in 0..segment.text.width() {
+                    assert_eq!(hit(&titles, 14, cols, x), Some(segment.command));
+                    x += 1;
+                }
+            }
+            assert!(x <= cols);
+            assert!(hit(&titles, 14, cols, x).is_none());
+            assert!((0..cols).any(|x| hit(&titles, 14, cols, x) == Some(Command::Switch(14))));
+        }
+        let mut out = Vec::new();
+        strip(&mut out, &titles, 14, 80, 24)?;
+        assert!(out.starts_with(b"\x1b[24;1H"));
+        assert!(out.ends_with(b"[+]\x1b[0m"));
+        Ok(())
+    }
+
+    #[test]
+    fn untrusted_titles_cannot_control_the_terminal() -> io::Result<()> {
+        let titles = vec!["\x1b]0;title\x07\u{202e}\u{2067}한글".to_owned()];
+        let mut out = Vec::new();
+        strip(&mut out, &titles, 0, 40, 15)?;
+        Palette::new(&titles, 0, false).draw(&mut out, 40, 8)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("\x1b]"));
+        assert!(!text.contains(['\x07', '\u{202e}', '\u{2067}']));
+        assert!(text.contains("한글"));
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_prompt_keeps_complete_graphemes_and_newest_text() {
+        assert_eq!(prompt("한글 검색", 7), "/ …검색");
+        assert_eq!(prompt("AB", 4), "/ AB");
+    }
+
+    #[test]
+    fn clicking_a_scrolled_result_runs_the_displayed_command() -> io::Result<()> {
+        let mut palette = Palette::new(&[], 0, false);
+        palette.input(&key(KeyCode::PageDown), 4);
+        let mut out = Vec::new();
+        palette.draw(&mut out, 50, 4)?;
+        assert!(String::from_utf8_lossy(&out).contains("Next tab"));
+        let click = InputEvent::Mouse {
+            button: MouseButton::Left,
+            pressed: true,
+            column: 4,
+            row: 1,
+            modifiers: Modifiers::empty(),
+        };
+        assert!(matches!(
+            palette.input(&click, 4),
+            PaletteAction::Run(Command::Next)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn filter_and_run_tabs_or_commands() {
+        let titles = vec!["Home".to_owned(), "한글 문서".to_owned()];
+        for (query, command) in [
+            ("한글", Command::Switch(1)),
+            ("HOME", Command::Switch(0)),
+            ("새 탭", Command::New),
+            ("ctrl+w", Command::Close),
+            ("복원", Command::Reopen),
+        ] {
+            let mut palette = Palette::new(&titles, 0, true);
+            palette.input(&InputEvent::Paste(query.to_owned()), 6);
+            assert!(
+                matches!(palette.input(&key(KeyCode::Enter),6), PaletteAction::Run(result) if result == command)
+            );
+        }
+        let mut palette = Palette::new(&titles, 0, false);
+        palette.input(&InputEvent::Paste("복원".to_owned()), 6);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 6),
+            PaletteAction::Ignore
+        ));
+        assert!(matches!(
+            palette.input(&key(KeyCode::Escape), 6),
+            PaletteAction::Cancel
+        ));
+    }
+}

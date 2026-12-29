@@ -428,6 +428,27 @@ impl ExternalFrameSequence {
         options: ExternalFrameOptions,
         control: &TerminalTransactionControl<'_>,
     ) -> Result<ExternalFrameSequenceOutput, ExternalFrameError> {
+        self.push_png_base64_with_overlay_controlled(
+            generation,
+            png_base64,
+            capabilities,
+            options,
+            control,
+            |_| Ok(()),
+        )
+    }
+
+    /// Apply a local overlay before color reduction and diffing. Failures leave
+    /// the last accepted surface and generation intact.
+    pub fn push_png_base64_with_overlay_controlled(
+        &mut self,
+        generation: u64,
+        png_base64: &str,
+        capabilities: &TerminalCapabilities,
+        options: ExternalFrameOptions,
+        control: &TerminalTransactionControl<'_>,
+        overlay: impl FnOnce(&mut Surface) -> Result<(), SurfaceError>,
+    ) -> Result<ExternalFrameSequenceOutput, ExternalFrameError> {
         control.checkpoint()?;
         self.validate_generation(generation)?;
         let backend = Self::select_cell_backend(capabilities, options.backend)?;
@@ -437,7 +458,7 @@ impl ExternalFrameSequence {
             options.decode_limits,
             control,
         )?;
-        let projection = project_external_frame_rgba_with_terminal_background_controlled(
+        let mut projection = project_external_frame_rgba_with_terminal_background_controlled(
             surface,
             backend,
             options.columns,
@@ -446,6 +467,12 @@ impl ExternalFrameSequence {
             self.terminal_background,
             control,
         )?;
+        control.checkpoint()?;
+        let Projection::Cells(cells) = &mut projection;
+        overlay(cells)?;
+        if cells.columns() != options.columns || cells.rows() != options.rows {
+            return Err(ExternalFrameError::InvalidSequenceGeometry);
+        }
         let projection =
             degrade_projection_for_capabilities_controlled(projection, *capabilities, control)?;
         self.push_generation_projection_controlled(
@@ -529,7 +556,7 @@ fn degrade_projection_for_capabilities_controlled(
 ) -> Result<Projection, ExternalFrameError> {
     let Projection::Cells(surface) = projection;
     Ok(Projection::Cells(degrade_surface_for_capabilities(
-        &surface,
+        surface,
         capabilities,
         control,
     )?))
@@ -748,6 +775,9 @@ fn composite_external_frame_alpha(
             control.checkpoint()?;
         }
         let alpha = pixel.alpha;
+        if alpha == u8::MAX {
+            continue;
+        }
         pixel.red = composite_channel(pixel.red, terminal_background.red, alpha);
         pixel.green = composite_channel(pixel.green, terminal_background.green, alpha);
         pixel.blue = composite_channel(pixel.blue, terminal_background.blue, alpha);
@@ -866,43 +896,42 @@ fn rgba_surface_from_decoded(
         .map_err(|_| ExternalFrameError::Allocation {
             requested: pixel_count,
         })?;
-    for (index, pixel) in decoded.chunks_exact(channels).enumerate() {
-        if index.is_multiple_of(PIXEL_CHECKPOINT_INTERVAL) {
-            control.checkpoint()?;
-        }
-        let rgba = match pixel {
-            [gray] => Rgba {
-                red: *gray,
-                green: *gray,
-                blue: *gray,
+    // The decoder already checked the exact byte count. Dispatch on the
+    // channel count once per batch so RGB and RGBA loops have fixed strides.
+    for batch in decoded.chunks(PIXEL_CHECKPOINT_INTERVAL * channels) {
+        control.checkpoint()?;
+        match channels {
+            3 => pixels.extend(batch.chunks_exact(3).map(|p| Rgba {
+                red: p[0],
+                green: p[1],
+                blue: p[2],
                 alpha: u8::MAX,
-            },
-            [gray, alpha] => Rgba {
-                red: *gray,
-                green: *gray,
-                blue: *gray,
-                alpha: *alpha,
-            },
-            [red, green, blue] => Rgba {
-                red: *red,
-                green: *green,
-                blue: *blue,
+            })),
+            4 => pixels.extend(batch.chunks_exact(4).map(|p| Rgba {
+                red: p[0],
+                green: p[1],
+                blue: p[2],
+                alpha: p[3],
+            })),
+            1 => pixels.extend(batch.iter().map(|&gray| Rgba {
+                red: gray,
+                green: gray,
+                blue: gray,
                 alpha: u8::MAX,
-            },
-            [red, green, blue, alpha] => Rgba {
-                red: *red,
-                green: *green,
-                blue: *blue,
-                alpha: *alpha,
-            },
+            })),
+            2 => pixels.extend(batch.chunks_exact(2).map(|p| Rgba {
+                red: p[0],
+                green: p[0],
+                blue: p[0],
+                alpha: p[1],
+            })),
             _ => {
                 return Err(ExternalFrameError::DecodedByteCountMismatch {
                     expected: pixel_count.saturating_mul(channels),
                     actual: decoded.len(),
                 });
             }
-        };
-        pixels.push(rgba);
+        }
     }
     control.checkpoint()?;
     RgbaSurface::new(width, height, pixels).map_err(ExternalFrameError::from)
@@ -1019,6 +1048,69 @@ mod tests {
         assert_eq!(
             cells.get(1, 0).map(|cell| cell.background),
             Some(crate::Color::Rgb(0, 0, 255))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_is_quantized_before_diff_and_rejected_updates_are_atomic()
+    -> Result<(), Box<dyn Error>> {
+        let cancellation = Cancellation::new();
+        let clock = VirtualClock::new(SystemTime::UNIX_EPOCH);
+        let control = control(&cancellation, &clock);
+        let capabilities = TerminalCapabilities {
+            color: crate::ColorLevel::Ansi256,
+            dumb: false,
+        };
+        let png = BASE64.encode(rgba_png(1, 1, &[255, 255, 255, 255])?);
+        let options = options(Backend::Quadrant, 2, 1);
+        let mut sequence = ExternalFrameSequence::new();
+        let overlay = |surface: &mut Surface| {
+            let mut cell = crate::Cell::new("한")?;
+            cell.foreground = crate::Color::Rgb(255, 0, 0);
+            surface.put_cell(0, 0, cell)
+        };
+        let frame = sequence.push_png_base64_with_overlay_controlled(
+            1,
+            &png,
+            &capabilities,
+            options,
+            &control,
+            overlay,
+        )?;
+        assert!(std::str::from_utf8(frame.output())?.contains("한"));
+        let cell = sequence.previous().and_then(|s| s.get(0, 0));
+        assert_eq!(
+            cell.map(|cell| cell.foreground),
+            Some(crate::Color::Indexed(196))
+        );
+        let failure = sequence.push_png_base64_with_overlay_controlled(
+            2,
+            &png,
+            &capabilities,
+            options,
+            &control,
+            |surface| {
+                *surface = Surface::new(1, 1, 1)?;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            failure,
+            Err(ExternalFrameError::InvalidSequenceGeometry)
+        ));
+        assert_eq!(sequence.latest_generation(), Some(1));
+        assert!(
+            sequence
+                .push_png_base64_with_overlay_controlled(
+                    2,
+                    &png,
+                    &capabilities,
+                    options,
+                    &control,
+                    overlay,
+                )?
+                .is_identical()
         );
         Ok(())
     }

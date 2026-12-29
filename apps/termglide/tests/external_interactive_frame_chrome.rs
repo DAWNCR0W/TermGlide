@@ -291,8 +291,9 @@ fn terminal_capabilities() -> TerminalCapabilities {
 }
 
 fn fixture_target() -> String {
-    let escaped =
-        url::form_urlencoded::byte_serialize(FIXTURE_DOCUMENT.as_bytes()).collect::<String>();
+    let escaped = url::form_urlencoded::byte_serialize(FIXTURE_DOCUMENT.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
     format!("data:text/html,{escaped}")
 }
 
