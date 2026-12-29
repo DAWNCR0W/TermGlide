@@ -196,3 +196,30 @@ async fn filtered_link_list_shows_the_destination_and_stays_local() -> TestResul
     assert!(ansi.contains("No typing"));
     Ok(())
 }
+
+#[tokio::test]
+async fn page_dialogs_dismiss_without_confirming_or_echoing_messages() -> TestResult {
+    let document = r#"<!doctype html><p id="result">Waiting</p>
+        <script>
+        document.onkeydown = () => {
+            alert('DIALOG_ONLY');
+            const decision = confirm('DIALOG_ONLY');
+            const value = prompt('DIALOG_ONLY');
+            document.getElementById('result').textContent = 'confirm=' + decision + ' prompt=' + value;
+        };
+        </script>"#;
+    let mut events = Vec::from(key(KeyCode::Character('x'), Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = tokio::time::timeout(
+        Duration::from_secs(25),
+        run_fixture(document, stream::iter(events)),
+    )
+    .await??
+    else {
+        return Ok(());
+    };
+    assert!(ansi.contains("confirm=false prompt=null"));
+    assert!(!ansi.contains("DIALOG_ONLY"));
+    Ok(())
+}

@@ -57,11 +57,25 @@ Identical small PNG payloads skip decoding. Larger images use cell or pixel comp
 - **One-shot ANSI images** use a single transfer. Kitty reuses Chrome’s encoded PNG.
   Sixel decodes the image, selects a palette and run-length encodes its color planes.
 
+By default background documents stay live. With `--freeze-background`, Chrome receives
+a lifecycle pause request after another page becomes active. It resumes that page before
+the next capture. A confirmed unload closes only inactive targets whose URLs can be
+reopened. After Chrome acknowledges a close, the client evicts local panel state and
+stores the URL for lazy loading. Pending URLs and the active tab are left alone.
+
 The address bar, reader, link picker and help consume their own input locally. The page
 keeps running behind these views. Returning to graphics invalidates the previous cell
 baseline so that text panels leave no stale rows. The reader uses a bounded snapshot of
 the main document’s rendered text. The picker validates HTTP(S) destinations in Rust and
 displays the destination origin ahead of the page-supplied label.
+
+## Dialog handling
+
+The application enables dialog dismissal on its page sessions. Chrome can block the
+command that opened a dialog until it receives a response. The CDP receive path sends
+a negative response on that same session and tracks its request ID within the existing
+response budget. This permits either response order without a nested wait. The local
+notice contains no dialog text. Library clients retain explicit dialog control by default.
 
 ## Product boundaries
 

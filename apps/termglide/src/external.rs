@@ -360,6 +360,7 @@ async fn render_connected_session(
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
 ) -> Result<ExternalRenderedPage, ExternalError> {
+    session.set_auto_dismiss_dialogs(true);
     let browser = browser_metadata(session.browser_version().await?);
     let mut page = {
         let mut page = session.attach_first_page().await?;

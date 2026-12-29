@@ -53,6 +53,7 @@ pub struct InteractiveOptions {
     pub graphics: Option<crate::graphics::GraphicsProtocol>,
     pub custom_viewport: bool,
     pub initial_tabs: Vec<String>,
+    pub freeze_background: bool,
     pub hybrid: bool,
 }
 
@@ -64,6 +65,7 @@ impl Default for InteractiveOptions {
             graphics: None,
             custom_viewport: false,
             initial_tabs: Vec::new(),
+            freeze_background: false,
             hybrid: false,
         }
     }
@@ -613,7 +615,7 @@ impl ExternalInteractiveState {
             max_operations: limits.sequence.max_operations,
             max_output_bytes: max_ansi_bytes,
         };
-        let tabs = tabs::Tabs::new(&target, &options.initial_tabs)?;
+        let tabs = tabs::Tabs::new(&target, &options.initial_tabs, options.freeze_background)?;
         let rows = tabs.rows(request.terminal_rows);
         let native = options.graphics.map(|protocol| {
             let mode = match protocol {
@@ -1019,6 +1021,12 @@ where
                             action=Action::Render;
                         }
                     }
+                    Ok(event) if event.method == "Page.javascriptDialogOpening" => {
+                        if event.session_id.as_ref() == Some(&engine.target_session_id) {
+                            state.controls.notice = Some("Page dialog dismissed");
+                            action = Action::Controls;
+                        }
+                    }
                     Ok(event)=>{
                         if state.metadata(&event,&engine.target_session_id) {
                             action=state.sync_tabs(engine,cancellation,&clock).await?;
@@ -1173,6 +1181,7 @@ async fn open_running_engine(
             .await);
         }
     };
+    cdp.set_auto_dismiss_dialogs(true);
     let target_session_id = match configure_target(&mut cdp, state).await {
         Ok(session_id) => session_id,
         Err(operation) => {

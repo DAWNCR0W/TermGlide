@@ -2,6 +2,19 @@
 
 All notable changes to TermGlide are recorded here. The project follows Semantic Versioning.
 
+## Unreleased
+
+- Pause inactive page tasks with `--freeze-background`, or unload inactive tabs from
+  the command palette after confirming that unsaved state may be discarded.
+- Render translated, scaled and partially clipped text more reliably in hybrid mode.
+- Set `TERMGLIDE_CELL_SIZE` to correct missing pixel measurements. Prefer the current
+  terminal type when inherited graphics hints disagree.
+- Dismiss blocking JavaScript dialogs without confirming actions or entering text.
+- Update base64 and compatible Rust dependencies, the Rust installer and the GitHub
+  Release action. Add optional Developer ID signing and notarization for macOS builds.
+- Improve cold Chrome startup diagnostics and isolate test connection deadlines
+  from simulated timeouts.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added
