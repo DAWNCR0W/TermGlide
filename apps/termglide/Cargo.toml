@@ -37,5 +37,8 @@ tg-platform = { path = "../../crates/tg-platform" }
 tg-terminal = { path = "../../crates/tg-terminal" }
 tg-url = { path = "../../crates/tg-url" }
 
+[dev-dependencies]
+portable-pty = "0.9.0"
+
 [lints]
 workspace = true

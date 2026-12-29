@@ -49,7 +49,7 @@ fn chrome_cli_e2e_renders_cells_and_rejects_invalid_executable() -> TestResult {
 }
 
 fn run_chrome_cli_checks(executable: &Path, temp_root: &Path) -> TestResult {
-    let mut render = chrome_command(temp_root, executable);
+    let mut render = chrome_command(temp_root, executable, "cells");
     render
         .arg("dump")
         .arg("--format")
@@ -61,8 +61,21 @@ fn run_chrome_cli_checks(executable: &Path, temp_root: &Path) -> TestResult {
     assert_no_isolated_profiles(temp_root)?;
     assert_no_isolated_scratch(rendered.process_id)?;
 
+    for (renderer, prefix) in [
+        ("kitty", b"\x1b_G".as_slice()),
+        ("sixel", b"\x1bP".as_slice()),
+    ] {
+        let mut command = chrome_command(temp_root, executable, renderer);
+        command.arg(DATA_HTML_FIXTURE);
+        let frame = run_bounded_child(command, renderer)?;
+        require_success(&frame, renderer)?;
+        assert!(frame.stdout.bytes.starts_with(prefix));
+        assert!(frame.stdout.bytes.ends_with(b"\x1b\\"));
+        assert_no_isolated_profiles(temp_root)?;
+    }
+
     let missing_executable = temp_root.join("missing-chrome-executable");
-    let mut invalid_override = chrome_command(temp_root, &missing_executable);
+    let mut invalid_override = chrome_command(temp_root, &missing_executable, "cells");
     invalid_override
         .arg("dump")
         .arg("--format")
@@ -85,7 +98,7 @@ fn run_chrome_cli_checks(executable: &Path, temp_root: &Path) -> TestResult {
     Ok(())
 }
 
-fn chrome_command(temp_root: &Path, executable: &Path) -> Command {
+fn chrome_command(temp_root: &Path, executable: &Path, renderer: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_termglide"));
     command
         .current_dir(temp_root)
@@ -100,7 +113,7 @@ fn chrome_command(temp_root: &Path, executable: &Path) -> Command {
         .arg("--viewport")
         .arg("320x180")
         .arg("--renderer")
-        .arg("cells");
+        .arg(renderer);
     command
 }
 

@@ -26,6 +26,8 @@ use tg_terminal::{
 use thiserror::Error;
 use url::Url;
 
+use crate::graphics::{self, GraphicsProtocol, PixelSize};
+
 /// Caller-selected policy inputs for one isolated external-engine launch.
 #[derive(Debug, Clone, Default)]
 pub struct ExternalEnginePolicies {
@@ -94,6 +96,7 @@ pub enum ExternalOutputKind {
     Inspect,
     SnapshotCells,
     SnapshotAnsi,
+    Graphics(GraphicsProtocol),
     DumpCells,
     DumpDom,
     DumpText,
@@ -107,6 +110,7 @@ impl fmt::Display for ExternalOutputKind {
             Self::Inspect => "inspect metadata",
             Self::SnapshotCells => "cell snapshot",
             Self::SnapshotAnsi => "ANSI snapshot",
+            Self::Graphics(_) => "terminal graphics",
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
             Self::DumpText => "visible text dump",
@@ -400,6 +404,23 @@ async fn render_connected_session(
         ExternalOutputKind::DumpAccessibility => {
             page.accessibility_enable().await?;
             rendered.accessibility = Some(page.accessibility_tree().await?);
+        }
+        ExternalOutputKind::Graphics(protocol) => {
+            let screenshot = page.capture_screenshot().await?;
+            let viewport = request.viewport;
+            let pixels = PixelSize {
+                width: (f64::from(viewport.width) * viewport.device_scale).round() as u32,
+                height: (f64::from(viewport.height) * viewport.device_scale).round() as u32,
+            };
+            rendered.ansi = Some(graphics::encode(
+                protocol,
+                &screenshot.data,
+                std::process::id(),
+                request.terminal_columns,
+                request.terminal_rows,
+                pixels,
+                request.limits.max_bytes,
+            )?);
         }
         ExternalOutputKind::Inspect
         | ExternalOutputKind::SnapshotCells

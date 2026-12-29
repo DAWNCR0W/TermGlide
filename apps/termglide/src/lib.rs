@@ -3,6 +3,8 @@
 mod address_bar;
 pub mod external;
 pub mod external_interactive;
+pub mod graphics;
+mod hybrid;
 pub mod interactive;
 mod links;
 mod reader;

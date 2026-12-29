@@ -1,0 +1,184 @@
+//! Run the actual TTY entry point with a local, self-contained Chrome document.
+#![cfg(unix)]
+
+use std::error::Error;
+use std::io::{Read, Write};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use tg_browser::{ExternalEngineError, discover_external_engine};
+
+const DOCUMENT: &str = r#"<!doctype html><meta charset="utf-8">
+<style>body{margin:0;background:white;color:black}h1{margin:8px;font:24px monospace}</style>
+<h1>한글</h1>
+<script>
+const heading = document.querySelector('h1');
+document.onkeydown = event => {
+    if (event.key === 'x') {
+        heading.textContent = 'Pressed';
+        document.body.style.background = 'lime';
+    }
+};
+document.onclick = () => {
+    heading.textContent = 'Clicked';
+    document.body.style.background = 'cyan';
+};
+</script>"#;
+const STATUS: &[u8] = b"\x1b[18;1H\x1b[0m\x1b[2K";
+const MAX_CAPTURE: usize = 2 * 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Session {
+    child: Box<dyn Child + Send + Sync>,
+    input: Box<dyn Write + Send>,
+    output: mpsc::Receiver<Vec<u8>>,
+    pending: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) && self.child.kill().is_ok() {
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Session {
+    fn start(renderer: &str, browser: &std::path::Path) -> Result<Self, Box<dyn Error>> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 18,
+            cols: 64,
+            pixel_width: 512,
+            pixel_height: 288,
+        })?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let input = pair.master.take_writer()?;
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_termglide"));
+        command.args(["--renderer", renderer, "--browser-executable"]);
+        command.arg(browser);
+        let encoded = url::form_urlencoded::byte_serialize(DOCUMENT.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
+        command.env("TERM", "xterm-256color");
+        command.env("COLORTERM", "truecolor");
+        command.env(
+            "TERMGLIDE_CONFIG_HOME",
+            std::env::temp_dir().join(format!("termglide-pty-{}", std::process::id())),
+        );
+        command.env_remove("NO_COLOR");
+        let child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+
+        // PTY reads can block indefinitely, so keep them off the test thread.
+        let (sender, output) = mpsc::sync_channel(8);
+        let session = Self {
+            child,
+            input,
+            output,
+            pending: Vec::new(),
+            deadline: Instant::now() + TIMEOUT,
+        };
+        thread::Builder::new().spawn(move || {
+            let mut buf = [0; 8192];
+            while let Ok(count) = reader.read(&mut buf) {
+                if count == 0 || sender.send(buf[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(session)
+    }
+
+    fn until(&mut self, marker: &[u8]) -> Result<String, Box<dyn Error>> {
+        let mut offset = 0;
+        loop {
+            if let Some(pos) = self.pending[offset..]
+                .windows(marker.len())
+                .position(|w| w == marker)
+            {
+                let tail = self.pending.split_off(offset + pos + marker.len());
+                return Ok(String::from_utf8(std::mem::replace(
+                    &mut self.pending,
+                    tail,
+                ))?);
+            }
+            offset = self.pending.len().saturating_sub(marker.len() - 1);
+            let chunk = self
+                .output
+                .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))?;
+            if self.pending.len() + chunk.len() > MAX_CAPTURE {
+                return Err("unexpectedly large PTY output".into());
+            }
+            self.pending.extend(chunk);
+        }
+    }
+
+    fn finish(&mut self) -> Result<String, Box<dyn Error>> {
+        self.input.write_all(b"\x03")?;
+        let tail = self.until(b"\x1b[?1049l")?;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                if !status.success() {
+                    return Err(format!("TermGlide exited with {status}").into());
+                }
+                break;
+            }
+            if Instant::now() >= self.deadline {
+                return Err("TermGlide did not exit after Ctrl-C".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(tail)
+    }
+}
+
+#[test]
+fn live_terminal_renders_and_repaints_then_restores_the_pty() -> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for renderer in ["kitty", "sixel", "hybrid"] {
+        let mut session = Session::start(renderer, &browser)?;
+        let first = session.until(STATUS)?;
+        session.input.write_all(b"x")?;
+        let second = session.until(STATUS)?;
+        session.input.write_all(b"\x1b[<0;8;6M\x1b[<0;8;6m")?;
+        let third = session.until(STATUS)?;
+        let tail = session.finish()?;
+
+        assert!(first.contains("\x1b[?1049h"));
+        let frames = [&first, &second, &third];
+        if renderer == "hybrid" {
+            assert!(first.contains("한글"));
+            assert!(second.contains("Pressed"));
+            assert!(third.contains("Clicked"));
+        } else {
+            for frame in frames {
+                assert!(frame.contains("\x1b\\"));
+                if renderer == "kitty" {
+                    assert!(frame.contains("\x1b_Ga=T,f=100"));
+                    assert!(frame.contains("iVBORw0KGgo"));
+                } else {
+                    assert!(frame.contains("\x1bP0;1;0q"));
+                }
+            }
+            assert_ne!(second, third);
+            if renderer == "kitty" {
+                assert!(tail.contains("\x1b_Ga=d,d=I,i="));
+            } else {
+                // The key and the click produce distinct, full-page Sixel colors.
+                assert!(second.contains(";2;0;100;0"));
+                assert!(third.contains(";2;0;100;100"));
+            }
+        }
+        assert!(tail.contains("\x1b[?25h"));
+        assert!(tail.contains("\x1b[?2004l"));
+    }
+    Ok(())
+}

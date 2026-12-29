@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
+use termglide::graphics::{GraphicsProtocol, PixelSize};
 use termglide::{external, external_interactive};
 use tg_config::{Config, ConfigError};
 use tg_core::{Cancellation, ErrorKind, ResourceLimits};
@@ -30,7 +31,7 @@ struct Cli {
     /// Path to Chrome or Chromium
     #[arg(global = true, long)]
     browser_executable: Option<PathBuf>,
-    /// Terminal graphics mode
+    /// Terminal graphics mode (hybrid uses quadrant cells for snapshots and pipes)
     #[arg(global = true, long, value_enum, default_value = "auto")]
     renderer: RendererChoice,
     /// Terminal color depth
@@ -76,6 +77,9 @@ struct Cli {
     /// Start in the text reader, or emit plain text when piped
     #[arg(long)]
     reader: bool,
+    /// Open an additional tab (repeat up to 15 times, interactive only)
+    #[arg(long, value_name = "URL_OR_QUERY")]
+    tab: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -115,6 +119,9 @@ enum RendererChoice {
     Halfblock,
     Quadrant,
     Braille,
+    Kitty,
+    Sixel,
+    Hybrid,
 }
 
 impl From<RendererChoice> for Backend {
@@ -123,7 +130,10 @@ impl From<RendererChoice> for Backend {
             RendererChoice::Auto => Self::Auto,
             RendererChoice::Cells => Self::Cells,
             RendererChoice::Halfblock => Self::Halfblock,
-            RendererChoice::Quadrant => Self::Quadrant,
+            RendererChoice::Quadrant
+            | RendererChoice::Kitty
+            | RendererChoice::Sixel
+            | RendererChoice::Hybrid => Self::Quadrant,
             RendererChoice::Braille => Self::Braille,
         }
     }
@@ -269,12 +279,20 @@ enum AppError {
     InvalidScale,
     #[error("data limit cannot be represented by this platform")]
     DataLimit,
+    #[error("--tab requires an interactive terminal")]
+    TabsRequireTerminal,
+    #[error("at most 15 additional tabs are supported")]
+    TabLimit,
 }
 
 impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
-            Self::Config(_) | Self::InvalidScale | Self::DataLimit => 2,
+            Self::Config(_)
+            | Self::InvalidScale
+            | Self::DataLimit
+            | Self::TabsRequireTerminal
+            | Self::TabLimit => 2,
             Self::Platform(_) => 40,
             Self::External(
                 external::ExternalError::UnsupportedOutput { .. }
@@ -313,6 +331,8 @@ struct RuntimeOptions {
     config_path: PathBuf,
     capabilities: TerminalCapabilities,
     backend: Backend,
+    graphics: Option<GraphicsProtocol>,
+    hybrid: bool,
     columns: u16,
     rows: u16,
     device_scale: f64,
@@ -335,7 +355,7 @@ struct ExternalChromeDoctor {
     error: Option<String>,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     install_panic_restore_hook();
     let cli = Cli::parse();
@@ -353,6 +373,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if !cli.tab.is_empty() && !is_interactive_request(&cli) {
+        return Err(AppError::TabsRequireTerminal);
+    }
     let runtime = runtime_options(&cli)?;
     if matches!(cli.command, Some(Command::Doctor)) {
         return print_doctor(&cli, &runtime).await;
@@ -361,9 +384,10 @@ async fn run(cli: Cli) -> Result<(), AppError> {
 }
 
 async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError> {
+    let target = command_target(cli, &runtime.config)?;
     if is_interactive_request(cli) {
-        let target = command_target(cli, &runtime.config)?;
-        let request = external_request(cli, runtime, &target);
+        let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
+        let request = external_request(cli, runtime, &target, runtime.graphics, true);
         external_interactive::run_terminal_with_options(
             request,
             &Cancellation::new(),
@@ -371,15 +395,29 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
             external_interactive::InteractiveOptions {
                 search_template: runtime.config.browser.default_search.clone(),
                 reader: cli.reader,
+                graphics: runtime.graphics,
+                hybrid: runtime.hybrid,
+                custom_viewport: cli.viewport.is_some(),
+                initial_tabs,
             },
         )
         .await?;
         return Ok(());
     }
 
-    let target = command_target(cli, &runtime.config)?;
     let output = external_output_kind(cli);
-    let page = external::render_for_output(external_request(cli, runtime, &target), output).await?;
+    let graphics = match output {
+        external::ExternalOutputKind::SnapshotAnsi | external::ExternalOutputKind::RenderOnce => {
+            runtime.graphics
+        }
+        _ => None,
+    };
+    let request = external_request(cli, runtime, &target, graphics, false);
+    let page = external::render_for_output(
+        request,
+        graphics.map_or(output, external::ExternalOutputKind::Graphics),
+    )
+    .await?;
     dispatch_external_output(cli, &page)
 }
 
@@ -418,11 +456,25 @@ fn runtime_options(cli: &Cli) -> Result<RuntimeOptions, AppError> {
     let mut capabilities = TerminalCapabilities::from_environment(&environment);
     apply_color_choice(&mut capabilities, cli.color);
     let requested = if matches!(cli.renderer, RendererChoice::Auto) {
-        parse_backend(&config.render.backend)?
+        RendererChoice::from_str(&config.render.backend, false)
+            .map_err(|error| AppError::Config(ConfigError::Validation(error)))?
     } else {
-        cli.renderer.into()
+        cli.renderer
     };
-    let backend = select_renderer(requested, &capabilities, &environment);
+    let detect = is_interactive_request(cli)
+        || (matches!(cli.command, Some(Command::Doctor)) && io::stdout().is_terminal());
+    let graphics = select_graphics(requested, &capabilities, &environment, detect);
+    let hybrid = detect
+        && graphics.is_none()
+        && config.javascript.enabled
+        && !cli.disable_javascript
+        && select_hybrid(
+            requested,
+            &capabilities,
+            &environment,
+            cli.viewport.is_some(),
+        );
+    let backend = select_renderer(requested.into(), &capabilities, &environment);
     let (columns, rows) = crossterm::terminal::size().unwrap_or((120, 40));
     let scale = cli.scale.unwrap_or(1.0);
     if !scale.is_finite() || scale <= 0.0 {
@@ -440,6 +492,8 @@ fn runtime_options(cli: &Cli) -> Result<RuntimeOptions, AppError> {
         config_path,
         capabilities,
         backend,
+        graphics,
+        hybrid,
         columns: columns.max(1),
         rows: rows.max(1),
         device_scale: f64::from(scale),
@@ -492,17 +546,72 @@ fn should_prefer_quadrant(
             .is_some_and(|program| program.eq_ignore_ascii_case("Apple_Terminal")))
 }
 
-fn parse_backend(value: &str) -> Result<Backend, AppError> {
-    match value.to_ascii_lowercase().as_str() {
-        "auto" => Ok(Backend::Auto),
-        "cells" => Ok(Backend::Cells),
-        "halfblock" => Ok(Backend::Halfblock),
-        "quadrant" => Ok(Backend::Quadrant),
-        "braille" => Ok(Backend::Braille),
-        _ => Err(AppError::Config(ConfigError::Validation(
-            "render.backend is invalid".to_owned(),
-        ))),
+fn select_graphics(
+    renderer: RendererChoice,
+    capabilities: &TerminalCapabilities,
+    environment: &HashMap<String, String>,
+    detect: bool,
+) -> Option<GraphicsProtocol> {
+    match renderer {
+        RendererChoice::Kitty => Some(GraphicsProtocol::Kitty),
+        RendererChoice::Sixel => Some(GraphicsProtocol::Sixel),
+        RendererChoice::Auto
+            if detect
+                && !capabilities.dumb
+                && capabilities.color != ColorLevel::Monochrome
+                && !environment.contains_key("NO_COLOR") =>
+        {
+            GraphicsProtocol::detect(environment)
+        }
+        _ => None,
     }
+}
+
+fn select_hybrid(
+    renderer: RendererChoice,
+    capabilities: &TerminalCapabilities,
+    environment: &HashMap<String, String>,
+    custom_viewport: bool,
+) -> bool {
+    if capabilities.dumb
+        || !matches!(
+            capabilities.color,
+            ColorLevel::Ansi256 | ColorLevel::TrueColor
+        )
+        || environment.contains_key("NO_COLOR")
+    {
+        return false;
+    }
+    match renderer {
+        RendererChoice::Hybrid => true,
+        RendererChoice::Auto => {
+            !custom_viewport
+                && !environment.contains_key("TMUX")
+                && !environment.contains_key("STY")
+                && !environment
+                    .get("TERM")
+                    .is_some_and(|term| term.starts_with("screen") || term.starts_with("tmux"))
+        }
+        _ => false,
+    }
+}
+
+fn additional_tabs(inputs: &[String], config: &Config) -> Result<Vec<String>, AppError> {
+    if inputs.len() > 15 {
+        return Err(AppError::TabLimit);
+    }
+    inputs
+        .iter()
+        .map(|input| {
+            let url = resolve_address(input, &config.browser.default_search)?;
+            let parsed =
+                url::Url::parse(url.serialized()).map_err(external::ExternalError::from)?;
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(external::ExternalError::TargetCredentialsDisallowed.into());
+            }
+            Ok(url.serialized().to_owned())
+        })
+        .collect()
 }
 
 fn command_target(cli: &Cli, config: &Config) -> Result<BrowserUrl, AppError> {
@@ -523,9 +632,35 @@ fn external_request(
     cli: &Cli,
     runtime: &RuntimeOptions,
     target: &BrowserUrl,
+    graphics: Option<GraphicsProtocol>,
+    interactive: bool,
 ) -> external::ExternalRenderRequest {
     let viewport = cli.viewport.map_or_else(
         || {
+            if interactive && runtime.hybrid {
+                return ExternalViewportPlan {
+                    viewport: ViewportArgument {
+                        width: u32::from(runtime.columns) * 7,
+                        height: u32::from(runtime.rows.saturating_sub(1).max(1)) * 15,
+                    },
+                    device_scale: runtime.device_scale,
+                };
+            }
+            if graphics.is_some() {
+                let rows = if interactive {
+                    runtime.rows.saturating_sub(1).max(1)
+                } else {
+                    runtime.rows
+                };
+                let pixels = PixelSize::terminal(runtime.columns, rows);
+                return ExternalViewportPlan {
+                    viewport: ViewportArgument {
+                        width: pixels.width,
+                        height: pixels.height,
+                    },
+                    device_scale: runtime.device_scale,
+                };
+            }
             external_default_viewport(
                 runtime.backend,
                 runtime.columns,
@@ -650,13 +785,10 @@ fn dispatch_external_output(
                 browser: &page.browser,
             })
         }
-        Some(Command::Snapshot { format, output, .. }) => {
-            let bytes = match format {
-                SnapshotFormat::Cells => page.cell_text()?.into_bytes(),
-                SnapshotFormat::Ansi => page.ansi()?.to_vec(),
-            };
-            write_atomic(output, &bytes)
-        }
+        Some(Command::Snapshot { format, output, .. }) => match format {
+            SnapshotFormat::Cells => write_atomic(output, page.cell_text()?.as_bytes()),
+            SnapshotFormat::Ansi => write_atomic(output, page.ansi()?),
+        },
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
             DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
@@ -698,9 +830,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("snapshot");
-    let temporary = parent.join(format!(".{file_name}.termglide.tmp"));
-    std::fs::write(&temporary, bytes)?;
-    if let Err(error) = std::fs::rename(&temporary, path) {
+    // Concurrent snapshots must never share a temporary file or follow an existing symlink.
+    let temporary = parent.join(format!(".{file_name}.termglide-{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&temporary)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
         let _cleanup_result = std::fs::remove_file(&temporary);
         return Err(AppError::Io(error));
     }
@@ -722,7 +857,12 @@ async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppErro
         os: std::env::consts::OS,
         architecture: std::env::consts::ARCH,
         config_file: runtime.config_path.display().to_string(),
-        renderer: format!("{:?}", runtime.backend).to_ascii_lowercase(),
+        renderer: match runtime.graphics {
+            Some(GraphicsProtocol::Kitty) => "kitty".to_owned(),
+            Some(GraphicsProtocol::Sixel) => "sixel".to_owned(),
+            None if runtime.hybrid => "hybrid".to_owned(),
+            None => format!("{:?}", runtime.backend).to_ascii_lowercase(),
+        },
         external_chrome: doctor_external_chrome(cli.browser_executable.clone()).await,
     };
     write_json_stdout(&report)
@@ -858,6 +998,79 @@ mod tests {
         let viewport = cli.viewport.ok_or("missing viewport")?;
         assert_eq!((viewport.width, viewport.height), (800, 600));
         Ok(())
+    }
+
+    #[test]
+    fn tab_arguments_resolve_before_launch() -> Result<(), Box<dyn Error>> {
+        let cli = Cli::try_parse_from([
+            "termglide",
+            "example.com",
+            "--tab",
+            "localhost:3000",
+            "--tab",
+            "rust tools",
+        ])?;
+        let mut config = tg_config::Config::default();
+        config.browser.default_search = "https://example.org/?s={query}".to_owned();
+        assert_eq!(
+            super::additional_tabs(&cli.tab, &config)?,
+            [
+                "http://localhost:3000/",
+                "https://example.org/?s=rust+tools"
+            ]
+        );
+        for bad in ["https://user:pass@example.com", "javascript:alert(1)", " "] {
+            assert!(super::additional_tabs(&[bad.into()], &config).is_err());
+        }
+        assert!(matches!(
+            super::additional_tabs(&vec!["example.com".to_owned(); 16], &config),
+            Err(AppError::TabLimit)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_graphics_require_a_color_terminal() -> Result<(), Box<dyn Error>> {
+        use super::{GraphicsProtocol, RendererChoice, select_graphics};
+        let mut env = HashMap::from([("TERM".to_owned(), "xterm-kitty".to_owned())]);
+        let caps = TerminalCapabilities::from_environment(&env);
+        assert_eq!(
+            select_graphics(RendererChoice::Auto, &caps, &env, true),
+            Some(GraphicsProtocol::Kitty)
+        );
+        assert_eq!(
+            select_graphics(RendererChoice::Auto, &caps, &env, false),
+            None
+        );
+        assert_eq!(
+            select_graphics(RendererChoice::Cells, &caps, &env, true),
+            None
+        );
+        env.insert("NO_COLOR".to_owned(), String::new());
+        assert_eq!(
+            select_graphics(RendererChoice::Auto, &caps, &env, true),
+            None
+        );
+        let cli = Cli::try_parse_from(["termglide", "--renderer", "sixel", "example.com"])?;
+        assert_eq!(
+            select_graphics(cli.renderer, &caps, &env, false),
+            Some(GraphicsProtocol::Sixel)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hybrid_auto_preserves_custom_viewports_and_mux_sessions() {
+        use super::{RendererChoice, select_hybrid};
+        let mut env = HashMap::from([("TERM".to_owned(), "xterm-256color".to_owned())]);
+        let caps = TerminalCapabilities::from_environment(&env);
+        assert!(select_hybrid(RendererChoice::Auto, &caps, &env, false));
+        assert!(!select_hybrid(RendererChoice::Auto, &caps, &env, true));
+        assert!(!select_hybrid(RendererChoice::Quadrant, &caps, &env, false));
+        env.insert("TMUX".to_owned(), "1".to_owned());
+        assert!(!select_hybrid(RendererChoice::Auto, &caps, &env, false));
+        env.insert("NO_COLOR".to_owned(), String::new());
+        assert!(!select_hybrid(RendererChoice::Hybrid, &caps, &env, false));
     }
 
     #[test]

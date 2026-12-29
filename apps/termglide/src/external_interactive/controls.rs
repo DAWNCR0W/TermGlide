@@ -29,11 +29,20 @@ pub(super) struct Controls {
     pub(super) view: View,
     pub(super) address: Option<AddressBar>,
     pub(super) notice: Option<&'static str>,
-    search_template: String,
-    consumed: Option<KeyCode>,
+    pub(super) search_template: String,
+    pub(super) consumed: Option<KeyCode>,
 }
 
 impl Controls {
+    pub(super) fn fresh(&self, home: bool) -> Self {
+        Self::new(
+            InteractiveOptions {
+                search_template: self.search_template.clone(),
+                ..Default::default()
+            },
+            home,
+        )
+    }
     pub(super) fn new(options: InteractiveOptions, home: bool) -> Self {
         Self {
             view: if home { View::Help } else { View::Page },
@@ -46,6 +55,7 @@ impl Controls {
 }
 
 pub(super) enum Action {
+    Quit,
     Forward,
     Ignore,
     Controls,
@@ -74,6 +84,25 @@ impl ExternalInteractiveState {
 
     pub(super) fn draw_controls(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
         let controls = &self.controls;
+        self.tabs.strip(out, self.columns, self.screen_rows)?;
+        if self.palette_visible() {
+            let hint = " Commands   Enter Run   Esc Back   Ctrl-C Quit ";
+            return write!(
+                out,
+                "\x1b[{};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",
+                self.rows,
+                &hint[..hint.len().min(self.columns.into())]
+            );
+        }
+        if controls.address.is_some() && controls.notice == Some("Tab limit reached (16)") {
+            let hint = " Tab limit (16)   Ctrl-W Close   Esc Cancel ";
+            return write!(
+                out,
+                "\x1b[{};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",
+                self.rows,
+                &hint[..hint.len().min(self.columns.into())]
+            );
+        }
         if let Some(bar) = &controls.address {
             return bar.draw(out, self.rows, self.columns);
         }
@@ -110,8 +139,8 @@ fn page_status(url: &Url, columns: u16) -> String {
         0..=24 => " g URL  r Read  ^C Quit",
         25..=39 => " g URL  r Read  ? Help  ^C Quit ",
         40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
-        75..=109 => " g URL  r Read  f Links  +/- Zoom  ? Help  Ctrl-C Quit ",
-        _ => " g URL  r Read  f Links  [ ] History  +/- Zoom  l Reload  ? Help  Ctrl-C Quit ",
+        75..=109 => " g URL  r Read  f Links  ^K Menu  ? Help  Ctrl-C Quit ",
+        _ => " g URL  r Read  f Links  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
@@ -132,22 +161,27 @@ pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::
         "TermGlide",
         "Browse with Chrome in your terminal",
         "",
-        "g / Ctrl-L     Enter an address or search",
-        "r / F2         Read page text",
-        "/  n  N        Find, next, previous in reader",
-        "f / F3         Filter and open links",
-        "[ / Alt+Left   Back",
-        "] / Alt+Right  Forward",
-        "+ / -          Zoom in / out",
-        "l / Ctrl-R     Reload",
-        "Tab / Enter    Focus / activate",
+        "Ctrl-K / F4       Find a tab or command",
+        "Ctrl-T / Ctrl-W   New tab / close tab",
+        "Ctrl-N / Ctrl-P   Next / previous tab",
+        "Alt-1..9 / Alt-U  Select tab / reopen URL",
+        "Alt-Enter         Open address or link in a tab",
+        "g / Ctrl-L        Enter an address or search",
+        "r / F2            Read page text",
+        "/  n  N           Find, next, previous in reader",
+        "f / F3            Filter and open links",
+        "[ / Alt+Left      Back",
+        "] / Alt+Right     Forward",
+        "+ / -             Zoom in / out",
+        "l / Ctrl-R        Reload",
+        "Tab / Enter       Focus / activate",
         "Arrows, PgUp, PgDn or mouse wheel to scroll",
         "",
-        "Esc            Close a panel",
-        "? / F1         Show shortcuts",
-        "Ctrl-C         Quit",
+        "Esc               Close a panel",
+        "? / F1            Show shortcuts",
+        "Ctrl-C            Quit",
     ];
-    let left = columns.saturating_sub(46) / 2 + 1;
+    let left = columns.saturating_sub(50) / 2 + 1;
     let top = rows.saturating_sub(LINES.len() as u16) / 2 + 1;
     write!(out, "\x1b[0m\x1b[2J\x1b[H")?;
     for (offset, line) in LINES.iter().enumerate() {
@@ -162,7 +196,7 @@ pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::
     Ok(())
 }
 
-fn address_url(text: &str, template: &str) -> Option<Url> {
+pub(super) fn address_url(text: &str, template: &str) -> Option<Url> {
     let input = resolve_address(text, template).ok()?;
     let url = Url::parse(input.serialized()).ok()?;
     (url.username().is_empty() && url.password().is_none()).then_some(url)
@@ -200,7 +234,7 @@ async fn submit(
     navigate(engine, state, url).await
 }
 
-async fn navigate(
+pub(super) async fn navigate(
     engine: &mut RunningExternalEngine,
     state: &mut ExternalInteractiveState,
     url: Url,
@@ -242,25 +276,28 @@ pub(super) async fn handle_input(
             state.controls.consumed = None;
             return Ok(Action::Ignore);
         }
-        return Ok(
-            if state.controls.address.is_none() && matches!(state.controls.view, View::Page) {
-                Action::Forward
-            } else {
-                Action::Ignore
-            },
-        );
+        return Ok(if state.controls.address.is_none() && state.shows_page() {
+            Action::Forward
+        } else {
+            Action::Ignore
+        });
     }
-    if let InputEvent::Mouse { row, column, .. } = input
-        && (*row >= state.rows.saturating_sub(1) || *column >= state.columns)
+    let was_page = state.shows_page();
+    let action = if let Some(action) =
+        super::tabs::route(running, state, input, cancellation, clock).await?
     {
-        return Ok(Action::Ignore);
-    }
-    let was_page = matches!(state.controls.view, View::Page);
-    let action = route_input(running, state, input, cancellation, clock).await?;
+        action
+    } else if matches!(input,InputEvent::Mouse{row,column,..} if *row>=state.rows.saturating_sub(1)||*column>=state.columns)
+    {
+        Action::Ignore
+    } else {
+        route_input(running, state, input, cancellation, clock).await?
+    };
     if let InputEvent::Key { code, .. } = input {
         state.controls.consumed = (!matches!(action, Action::Forward)).then(|| code.clone());
     }
-    if !was_page && matches!(state.controls.view, View::Page) {
+    if !was_page && state.shows_page() {
+        state.invalidate_image();
         state
             .frame
             .reset_controlled(&TerminalTransactionControl::new(cancellation, clock, None))?;
@@ -278,7 +315,20 @@ async fn route_input(
     let engine = running
         .as_mut()
         .ok_or(ExternalInteractiveError::StateUnavailable)?;
+    let in_new_tab = matches!(input,InputEvent::Key{code:KeyCode::Enter,kind:KeyEventKind::Press,modifiers,..} if modifiers.intersects(Modifiers::ALT|Modifiers::CONTROL));
     if let Some(bar) = &mut state.controls.address {
+        state.controls.notice = None;
+        if in_new_tab {
+            if state.tabs.full() {
+                state.controls.notice = Some("Tab limit reached (16)");
+                return Ok(Action::Controls);
+            }
+            if let Some(url) = address_url(bar.text(), &state.controls.search_template) {
+                state.controls.address = None;
+                return state.new_tab(engine, url, cancellation, clock).await;
+            }
+            return Ok(Action::Ignore);
+        }
         return match bar.edit(input) {
             Edit::Submit => {
                 let bar = state.controls.address.take().unwrap_or_default();
@@ -313,10 +363,24 @@ async fn route_input(
     };
     if !global && let View::Links(links) = &mut state.controls.view {
         state.controls.notice = None;
-        return match links.handle_input(input, state.rows.saturating_sub(1)) {
+        let enter = InputEvent::Key {
+            code: KeyCode::Enter,
+            kind: KeyEventKind::Press,
+            modifiers: Modifiers::empty(),
+            shifted_key: None,
+            base_layout_key: None,
+            text: None,
+        };
+        return match links.handle_input(
+            if in_new_tab { &enter } else { input },
+            state.rows.saturating_sub(1),
+        ) {
             LinkAction::Close => {
                 state.controls.view = View::Page;
                 Ok(Action::Render)
+            }
+            LinkAction::Open(url) if in_new_tab => {
+                state.new_tab(engine, url, cancellation, clock).await
             }
             LinkAction::Open(url) => navigate(engine, state, url).await,
             LinkAction::Redraw => Ok(Action::Render),
@@ -393,21 +457,7 @@ async fn route_input(
                 state.controls.view = View::Page;
                 return Ok(Action::Render);
             }
-            let mut target = engine.cdp.session(engine.target_session_id.clone())?;
-            match Links::load(&mut target).await {
-                Ok(Some(links)) => {
-                    state.controls.view = View::Links(links);
-                    Ok(Action::Render)
-                }
-                result => {
-                    state.controls.notice = Some(if result.is_ok() {
-                        "No web links"
-                    } else {
-                        "Links unavailable"
-                    });
-                    Ok(Action::Controls)
-                }
-            }
+            open_links(engine, state).await
         }
         KeyCode::Left | KeyCode::Right | KeyCode::Character('[' | ']')
             if (alt && matches!(code, KeyCode::Left | KeyCode::Right))
@@ -418,19 +468,7 @@ async fn route_input(
             } else {
                 1
             };
-            let mut target = engine.cdp.session(engine.target_session_id.clone())?;
-            if target.try_navigate_history_delta(delta).await? {
-                settle_navigation(&mut target).await?;
-                state.controls.view = View::Page;
-                Ok(Action::Render)
-            } else {
-                state.controls.notice = Some(if delta < 0 {
-                    "No earlier page"
-                } else {
-                    "No later page"
-                });
-                Ok(Action::Controls)
-            }
+            history(engine, state, delta).await
         }
         KeyCode::Character('+' | '-') if plain && on_page => {
             let direction = if *code == KeyCode::Character('+') {
@@ -451,7 +489,51 @@ async fn route_input(
     }
 }
 
-async fn reload(engine: &mut RunningExternalEngine) -> Result<Action, ExternalInteractiveError> {
+pub(super) async fn open_links(
+    engine: &mut RunningExternalEngine,
+    state: &mut ExternalInteractiveState,
+) -> Result<Action, ExternalInteractiveError> {
+    let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+    match Links::load(&mut target).await {
+        Ok(Some(links)) => {
+            state.controls.view = View::Links(links);
+            Ok(Action::Render)
+        }
+        result => {
+            state.controls.notice = Some(if result.is_ok() {
+                "No web links"
+            } else {
+                "Links unavailable"
+            });
+            Ok(Action::Controls)
+        }
+    }
+}
+
+pub(super) async fn history(
+    engine: &mut RunningExternalEngine,
+    state: &mut ExternalInteractiveState,
+    delta: i32,
+) -> Result<Action, ExternalInteractiveError> {
+    state.controls.address = None;
+    let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+    if target.try_navigate_history_delta(delta).await? {
+        settle_navigation(&mut target).await?;
+        state.controls.view = View::Page;
+        Ok(Action::Render)
+    } else {
+        state.controls.notice = Some(if delta < 0 {
+            "No earlier page"
+        } else {
+            "No later page"
+        });
+        Ok(Action::Controls)
+    }
+}
+
+pub(super) async fn reload(
+    engine: &mut RunningExternalEngine,
+) -> Result<Action, ExternalInteractiveError> {
     let mut target = engine.cdp.session(engine.target_session_id.clone())?;
     target.reload().await?;
     settle_navigation(&mut target).await?;

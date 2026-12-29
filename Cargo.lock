@@ -1278,6 +1278,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "portable-pty",
  "serde",
  "serde_json",
  "tg-browser",
