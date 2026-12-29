@@ -24,6 +24,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 unicode-width.workspace = true
+unicode-segmentation.workspace = true
 url.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -35,6 +36,9 @@ tg-network = { path = "../../crates/tg-network" }
 tg-platform = { path = "../../crates/tg-platform" }
 tg-terminal = { path = "../../crates/tg-terminal" }
 tg-url = { path = "../../crates/tg-url" }
+
+[dev-dependencies]
+portable-pty = "0.9.0"
 
 [lints]
 workspace = true

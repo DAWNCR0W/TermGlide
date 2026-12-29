@@ -15,6 +15,9 @@ cargo build --locked --release -p termglide
 The integration tests use local loopback fixtures. Tests that require Chrome return without running
 when no executable is discovered, so a green test command alone does not prove browser readiness.
 
+The separate Chrome integration job on Ubuntu checks that Chrome is available before
+running the live terminal and multi-tab tests. This check is required for promotion to main.
+
 ## Browser runtime check
 
 Run the public diagnostic and confirm `external_chrome.status` is `ready`:
@@ -27,7 +30,7 @@ Then run a real interactive PTY smoke against a local data URL:
 
 ```console
 ./target/release/termglide \
-  'data:text/html,<title>TermGlide 1.0</title><body>TermGlide 1.0</body>'
+  'data:text/html,<title>TermGlide 1.1</title><body>TermGlide 1.1</body>'
 ```
 
 Verify that a frame appears, input and resize work, `Ctrl-C` exits, the terminal is restored, the
@@ -40,3 +43,39 @@ env -u NO_COLOR TERM=xterm-256color cargo test --locked -p termglide \
   --test external_terminal_backend_matrix_chrome \
   external_terminal_backend_matrix_chrome -- --exact --nocapture
 ```
+
+## Interactive regression checks
+
+Run the local Chrome tests for editable fields, address input, link filtering, delayed
+JavaScript paints and text extraction.
+
+```console
+cargo test --locked -p termglide --test external_interactive_controls_chrome --test external_cli_dom
+```
+
+For a manual session, open a page on a local HTTP server with two links, a text field
+and enough text to scroll. Confirm that typing `gl+-rf` in the field leaves the page open.
+Use `Ctrl-L` to paste a second URL, edit it, then cancel. Check that no pasted text reached
+the field. Use `F2` to search the reader with `/`, resize the terminal and check that the
+match stays visible. Press `Esc`, open the link picker with `F3`, filter and follow a link.
+On a page with no focused editor, verify `[` and `]` restore the expected documents.
+Check `Ctrl-C` and terminal restoration from each panel.
+
+## Graphics and tab checks
+
+```console
+cargo test --locked -p termglide --test multi_tab_chrome --test live_terminal_chrome
+cargo test --locked -p tg-terminal --lib
+./target/release/termglide --renderer hybrid "file://$PWD/docs/demo.html"
+```
+
+Click **Change sky**, then try the reader, command palette and link picker. Repeat with
+`--renderer kitty` or `--renderer sixel` in a compatible terminal. Resize the terminal,
+switch to a second tab, then switch back and check that the new sky is still visible.
+No graphics should remain after quitting. To test lazy loading, start with a second
+`--tab` URL on a local HTTP server and observe that its request arrives only after
+selecting that tab.
+
+The live terminal test is Unix-only. It uses an actual PTY and local Chrome, checks
+protocol framing, image cleanup, Korean text, keyboard and mouse updates, and terminal
+restoration. It does not require a graphical desktop or a separate emulator installation.

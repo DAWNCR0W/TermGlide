@@ -137,7 +137,9 @@ async fn external_interactive_renders_input_mutation_and_resize() -> TestResult 
 fn fixture_target() -> String {
     format!(
         "data:text/html,{}",
-        url::form_urlencoded::byte_serialize(FIXTURE_DOCUMENT.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(FIXTURE_DOCUMENT.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
     )
 }
 

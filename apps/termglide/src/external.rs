@@ -15,7 +15,9 @@ use tg_browser::{
     launch_external_engine,
 };
 use tg_core::{Cancellation, SystemClock};
-use tg_network::{CdpAccessibilityTree, CdpBrowserVersion, CdpError, CdpLimits, CdpSession};
+use tg_network::{
+    CdpAccessibilityTree, CdpBrowserVersion, CdpError, CdpLimits, CdpSession, CdpTargetSession,
+};
 use tg_terminal::{
     Backend, ExternalFrameDecodeLimits, ExternalFrameError, ExternalFrameOptions,
     ExternalFrameSequence, ExternalFrameSequenceLimits, ProjectionLimits, Surface,
@@ -23,6 +25,8 @@ use tg_terminal::{
 };
 use thiserror::Error;
 use url::Url;
+
+use crate::graphics::{self, GraphicsProtocol, PixelSize};
 
 /// Caller-selected policy inputs for one isolated external-engine launch.
 #[derive(Debug, Clone, Default)]
@@ -82,6 +86,7 @@ pub struct ExternalRenderedPage {
     pub cells: Option<Surface>,
     pub ansi: Option<Vec<u8>>,
     pub outer_html: Option<String>,
+    pub text: Option<String>,
     pub accessibility: Option<CdpAccessibilityTree>,
 }
 
@@ -91,8 +96,10 @@ pub enum ExternalOutputKind {
     Inspect,
     SnapshotCells,
     SnapshotAnsi,
+    Graphics(GraphicsProtocol),
     DumpCells,
     DumpDom,
+    DumpText,
     DumpAccessibility,
     RenderOnce,
 }
@@ -103,8 +110,10 @@ impl fmt::Display for ExternalOutputKind {
             Self::Inspect => "inspect metadata",
             Self::SnapshotCells => "cell snapshot",
             Self::SnapshotAnsi => "ANSI snapshot",
+            Self::Graphics(_) => "terminal graphics",
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
+            Self::DumpText => "visible text dump",
             Self::DumpAccessibility => "accessibility tree dump",
             Self::RenderOnce => "one-shot render",
         })
@@ -136,6 +145,10 @@ pub enum ExternalError {
     MissingOuterHtml,
     #[error("external Chrome DOM output used {actual} bytes, exceeding its quota of {maximum}")]
     DomOutputLimit { actual: usize, maximum: usize },
+    #[error("visible page text exceeds the output limit of {maximum} bytes")]
+    TextOutputLimit { maximum: usize },
+    #[error("could not read the visible page text")]
+    MissingText,
     #[error("external Chrome accessibility tree was not captured for this output")]
     MissingAccessibilityTree,
     #[error("external engine target or proxy URL is invalid: {0}")]
@@ -187,8 +200,7 @@ pub async fn render(request: ExternalRenderRequest) -> Result<ExternalRenderedPa
 
 /// Executes one noninteractive Chrome rendering pass for the requested output shape.
 ///
-/// DOM output remains separate from screenshot projection so a caller never receives fabricated
-/// cells or ANSI data for `dump --format dom`.
+/// DOM, visible text and accessibility output skip screenshot projection.
 pub async fn render_for_output(
     request: ExternalRenderRequest,
     output: ExternalOutputKind,
@@ -366,17 +378,49 @@ async fn render_connected_session(
         page
     };
 
-    let (cells, ansi, outer_html, accessibility) = match output {
+    let mut rendered = ExternalRenderedPage {
+        target: request.target.clone(),
+        browser,
+        cells: None,
+        ansi: None,
+        outer_html: None,
+        text: None,
+        accessibility: None,
+    };
+    match output {
         ExternalOutputKind::DumpDom => {
             let root_node_id = page.dom_get_document().await?;
             let outer_html = page.dom_get_outer_html(root_node_id).await?;
             validate_dom_output(request, &outer_html)?;
-            (None, None, Some(outer_html), None)
+            rendered.outer_html = Some(outer_html);
+        }
+        ExternalOutputKind::DumpText => {
+            rendered.text = Some(
+                visible_text(&mut page, request.limits.max_bytes, false)
+                    .await?
+                    .text,
+            );
         }
         ExternalOutputKind::DumpAccessibility => {
             page.accessibility_enable().await?;
-            let accessibility = page.accessibility_tree().await?;
-            (None, None, None, Some(accessibility))
+            rendered.accessibility = Some(page.accessibility_tree().await?);
+        }
+        ExternalOutputKind::Graphics(protocol) => {
+            let screenshot = page.capture_screenshot().await?;
+            let viewport = request.viewport;
+            let pixels = PixelSize {
+                width: (f64::from(viewport.width) * viewport.device_scale).round() as u32,
+                height: (f64::from(viewport.height) * viewport.device_scale).round() as u32,
+            };
+            rendered.ansi = Some(graphics::encode(
+                protocol,
+                &screenshot.data,
+                std::process::id(),
+                request.terminal_columns,
+                request.terminal_rows,
+                pixels,
+                request.limits.max_bytes,
+            )?);
         }
         ExternalOutputKind::Inspect
         | ExternalOutputKind::SnapshotCells
@@ -385,18 +429,91 @@ async fn render_connected_session(
         | ExternalOutputKind::RenderOnce => {
             let screenshot = page.capture_screenshot().await?;
             let (cells, ansi) = project_screenshot(request, &screenshot.data)?;
-            (Some(cells), Some(ansi), None, None)
+            rendered.cells = Some(cells);
+            rendered.ansi = Some(ansi);
         }
-    };
+    }
+    Ok(rendered)
+}
 
-    Ok(ExternalRenderedPage {
-        target: request.target.clone(),
-        browser,
-        cells,
-        ansi,
-        outer_html,
-        accessibility,
+pub(crate) struct VisibleText {
+    pub text: String,
+    pub article_start: Option<String>,
+}
+
+/// Read rendered text without sending an unbounded string over CDP. The reader
+/// can show a marked prefix, while a dump must fit the entire UTF-8 output.
+pub(crate) async fn visible_text(
+    target: &mut CdpTargetSession<'_>,
+    max_bytes: usize,
+    reader: bool,
+) -> Result<VisibleText, ExternalError> {
+    // UTF-16 code units never outnumber UTF-8 bytes. Limit the transfer first,
+    // then enforce the actual byte budget on the decoded, terminal-safe text.
+    let limit = max_bytes.min(CdpLimits::default().max_message_bytes);
+    let expression = format!(
+        r#"(() => {{
+            const text = document.body?.innerText ?? '';
+            let end = Math.min(text.length, {limit});
+            const last = text.charCodeAt(end - 1);
+            if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+            // A single rendered article is a useful entry point on long pages.
+            // Keep the full document so Home, search and scrolling still reach the navigation.
+            let article = '';
+            if ({reader}) {{
+                const articles = document.getElementsByTagName('article');
+                if (articles.length === 1 && articles[0].getClientRects().length) {{
+                    const body = articles[0].innerText.trim();
+                    if (body.length >= 160) article = body.slice(0, 96).toWellFormed();
+                }}
+            }}
+            return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article}};
+        }})()"#
+    );
+    let evaluation = target.runtime_evaluate(&expression, true).await?;
+    if evaluation.exception_details.is_some() {
+        return Err(ExternalError::MissingText);
+    }
+    let value = &evaluation.result["value"];
+    let text = value["text"].as_str().ok_or(ExternalError::MissingText)?;
+    let clipped = value["truncated"]
+        .as_bool()
+        .ok_or(ExternalError::MissingText)?;
+    let text = bounded_text(text, clipped, max_bytes, reader)?;
+    let article_start = value["article"]
+        .as_str()
+        .filter(|anchor| reader && !anchor.is_empty() && anchor.len() <= 384)
+        .map(str::to_owned);
+    Ok(VisibleText {
+        text,
+        article_start,
     })
+}
+
+fn bounded_text(
+    text: &str,
+    clipped: bool,
+    max_bytes: usize,
+    truncate: bool,
+) -> Result<String, ExternalError> {
+    const MARKER: &str = "\n[… truncated]";
+    let mut safe: String = text
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\t' => ch,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => ' ',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    if clipped || safe.len() > max_bytes {
+        if !truncate || max_bytes < MARKER.len() {
+            return Err(ExternalError::TextOutputLimit { maximum: max_bytes });
+        }
+        safe.truncate(safe.floor_char_boundary(max_bytes - MARKER.len()));
+        safe.push_str(MARKER);
+    }
+    Ok(safe)
 }
 
 fn launch_options(
@@ -696,7 +813,31 @@ pub enum ExternalCleanupError {
 mod tests {
     use tg_terminal::Backend;
 
-    use super::cell_projection_backend;
+    use super::{ExternalError, bounded_text, cell_projection_backend};
+
+    #[test]
+    fn visible_text_preserves_line_breaks_without_terminal_controls() -> Result<(), ExternalError> {
+        let text = bounded_text("a\u{1b}[2J\u{9b}b\r\n\t한글", false, 32, false)?;
+        assert_eq!(text, "a [2J b \n\t한글");
+        Ok(())
+    }
+
+    #[test]
+    fn reader_clips_at_utf8_boundaries_while_dump_rejects_partial_text() -> Result<(), ExternalError>
+    {
+        let limit = "한\n[… truncated]".len() + 1;
+        let text = "한🦀abcdefghijklmnop";
+        assert_eq!(bounded_text(text, false, limit, true)?, "한\n[… truncated]");
+        assert!(matches!(
+            bounded_text(text, false, limit, false),
+            Err(ExternalError::TextOutputLimit { .. })
+        ));
+        assert!(matches!(
+            bounded_text("short", true, limit, false),
+            Err(ExternalError::TextOutputLimit { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn screenshot_projection_stays_in_the_cell_and_ansi_boundary() {

@@ -39,10 +39,41 @@ pub enum InteractiveEvent {
 
 pub(crate) fn external_crossterm_events()
 -> impl Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin {
-    EventStream::new().map(|event| match event {
-        Ok(event) => translate_external_crossterm_event(event),
-        Err(error) => Err(InteractiveError::Io(error)),
+    EventStream::new().flat_map(|event| {
+        let event = match event {
+            Ok(event) => translate_external_crossterm_event(event),
+            Err(error) => Err(InteractiveError::Io(error)),
+        };
+        // Unix terminals normally report only presses. Windows supplies native releases.
+        let release = if cfg!(unix) {
+            event.as_ref().ok().and_then(key_release).map(Ok)
+        } else {
+            None
+        };
+        futures_util::stream::iter(std::iter::once(event).chain(release))
     })
+}
+
+fn key_release(event: &InteractiveEvent) -> Option<InteractiveEvent> {
+    let InteractiveEvent::Input(ShellInputEvent::Terminal(InputEvent::Key {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press | KeyEventKind::Repeat,
+        shifted_key,
+        base_layout_key,
+        ..
+    })) = event
+    else {
+        return None;
+    };
+    Some(terminal_event(InputEvent::Key {
+        code: code.clone(),
+        modifiers: *modifiers,
+        kind: KeyEventKind::Release,
+        shifted_key: *shifted_key,
+        base_layout_key: *base_layout_key,
+        text: None,
+    }))
 }
 
 pub fn translate_crossterm_event(event: Event) -> Result<InteractiveEvent, InteractiveError> {
@@ -235,9 +266,28 @@ mod tests {
     use tg_terminal::{InputEvent, MouseButton};
 
     use super::{
-        InteractiveEvent, UnsupportedInputFeature, translate_crossterm_event,
+        InteractiveEvent, UnsupportedInputFeature, key_release, translate_crossterm_event,
         translate_external_crossterm_event,
     };
+
+    #[test]
+    fn terminal_key_release_preserves_key_without_repeating_text() -> Result<(), Box<dyn Error>> {
+        let event = KeyEvent::new(CrosstermKeyCode::Char('G'), KeyModifiers::SHIFT);
+        let press = translate_external_crossterm_event(Event::Key(event))?;
+        let release = key_release(&press).ok_or("missing key release")?;
+        assert!(matches!(
+            release,
+            InteractiveEvent::Input(ShellInputEvent::Terminal(InputEvent::Key {
+                code: tg_terminal::KeyCode::Character('G'),
+                kind: tg_terminal::KeyEventKind::Release,
+                text: None,
+                ..
+            }))
+        ));
+        assert!(key_release(&release).is_none());
+        assert!(key_release(&InteractiveEvent::Quit).is_none());
+        Ok(())
+    }
 
     #[test]
     fn control_c_quits() -> Result<(), Box<dyn Error>> {

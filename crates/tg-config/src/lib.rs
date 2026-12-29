@@ -3,8 +3,10 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tg_url::{BrowserUrl, SearchEngine};
 use thiserror::Error;
+use url::Url;
+
+use tg_url::{BrowserUrl, SearchEngine};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -115,11 +117,42 @@ impl Config {
             .map_err(|error| ConfigError::Validation(error.to_string()))?;
         if !matches!(
             self.render.backend.as_str(),
-            "auto" | "cells" | "halfblock" | "quadrant" | "braille"
+            "auto" | "cells" | "halfblock" | "quadrant" | "braille" | "kitty" | "sixel" | "hybrid"
         ) {
             return Err(ConfigError::Validation(
-                "render.backend must be auto, cells, halfblock, quadrant, or braille".to_owned(),
+                "render.backend must be auto, cells, halfblock, quadrant, braille, kitty, sixel, or hybrid"
+                    .to_owned(),
             ));
+        }
+        if !self.network.proxy.is_empty() {
+            let proxy = Url::parse(&self.network.proxy).map_err(|_| {
+                ConfigError::Validation("network.proxy must be a valid URL".to_owned())
+            })?;
+            if !matches!(proxy.scheme(), "http" | "https" | "socks4" | "socks5") {
+                return Err(ConfigError::Validation(
+                    "network.proxy scheme must be http, https, socks4, or socks5".to_owned(),
+                ));
+            }
+            if proxy.host_str().is_none() {
+                return Err(ConfigError::Validation(
+                    "network.proxy must include a host".to_owned(),
+                ));
+            }
+            if !proxy.username().is_empty() || proxy.password().is_some() {
+                return Err(ConfigError::Validation(
+                    "network.proxy must not include credentials".to_owned(),
+                ));
+            }
+            if !matches!(proxy.path(), "" | "/") {
+                return Err(ConfigError::Validation(
+                    "network.proxy must not include a path".to_owned(),
+                ));
+            }
+            if proxy.query().is_some() || proxy.fragment().is_some() {
+                return Err(ConfigError::Validation(
+                    "network.proxy must not include a query or fragment".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -141,7 +174,40 @@ mod tests {
     fn unknown_and_removed_fields_are_rejected() {
         assert!(toml::from_str::<Config>("version=1\nunknown=true").is_err());
         let mut config = Config::default();
-        config.render.backend = "kitty".to_owned();
+        for protocol in ["kitty", "sixel", "hybrid"] {
+            config.render.backend = protocol.to_owned();
+            assert!(config.validate().is_ok());
+        }
+        config.render.backend = "unknown".to_owned();
         assert!(matches!(config.validate(), Err(ConfigError::Validation(_))));
+    }
+
+    #[test]
+    fn proxy_must_be_a_supported_url() {
+        let mut config = Config::default();
+        for proxy in [
+            "http://127.0.0.1:8080",
+            "https://proxy.example.com:3128",
+            "socks4://127.0.0.1:1080",
+            "socks5://127.0.0.1:1080",
+        ] {
+            config.network.proxy = proxy.to_owned();
+            assert!(config.validate().is_ok(), "expected {proxy} to validate");
+        }
+        for proxy in [
+            "ftp://127.0.0.1:21",
+            "socks5:/path",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/proxy",
+            "http://127.0.0.1:8080/?a=b",
+            "http://127.0.0.1:8080#fragment",
+            "not a url",
+        ] {
+            config.network.proxy = proxy.to_owned();
+            assert!(
+                matches!(config.validate(), Err(ConfigError::Validation(_))),
+                "expected {proxy} to be rejected"
+            );
+        }
     }
 }

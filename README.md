@@ -7,26 +7,57 @@
 [![Rust 1.92+](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](#license)
 
-TermGlide runs a local Chrome or Chromium process, controls it over the loopback Chrome DevTools
-Protocol (CDP), and projects the rendered page into terminal cells. Version 1.0 intentionally has
-one browser engine and one lifecycle: every session uses an isolated temporary browser profile
-that is removed when the session ends.
+TermGlide is a graphical terminal browser backed by local Chrome or Chromium. Browse a
+page with your mouse, search its text without leaving the terminal, or filter links by name
+and open one in another tab. All tabs in a session share an isolated temporary profile.
 
-![TermGlide rendering a graphical web page inside Terminal.app](docs/images/termglide-terminal-demo.png)
+![TermGlide showing the local field guide with Korean text and a mountain illustration](docs/images/hybrid.png)
 
-_TermGlide 1.0 running in Terminal.app with the quadrant renderer and an isolated Chrome session._
+_The [local demo](docs/demo.html) rendered from TermGlide’s hybrid ANSI output at 128 × 38.
+The text uses terminal glyphs. The mountains use colored block characters._
 
-## Included in 1.0
+## Try TermGlide 1.1
 
-- Interactive browsing with keyboard, mouse, scrolling, reload, zoom, and an address bar.
-- `cells`, `halfblock`, `quadrant`, and `braille` terminal renderers with automatic selection.
-- Deterministic `doctor`, `inspect`, `snapshot`, and `dump` commands for automation.
-- DOM and accessibility-tree dumps through CDP.
-- Optional proxy, proxy-bypass, user-agent, image, JavaScript, viewport, scale, and data-limit
-  controls.
+Download the archive and matching checksum from the [1.1.0 release](https://github.com/DAWNCR0W/TermGlide/releases/tag/v1.1.0).
+Extract the executable, add it to your PATH and open two pages.
 
-TermGlide does not include a separate Rust-native web engine, persistent Chrome profiles, browser
-extensions, credential import, synchronization, or a remote-browser mode.
+```console
+termglide doctor
+termglide https://example.com --tab https://github.com/DAWNCR0W/TermGlide
+```
+
+Press `Ctrl-N` to load the second tab. Press `r` to read the README, `/` to find a phrase,
+and `Esc` to return to graphics. Press `Ctrl-K` to find a tab or command by name.
+
+## Choose a renderer
+
+| Mode | What appears in the terminal |
+| --- | --- |
+| `auto` | Uses terminal hints to choose a supported mode. The default for interactive sessions |
+| `hybrid` | Renders visible text as terminal glyphs over a quadrant image. Works in ordinary Unicode color terminals |
+| `kitty` | Transfers PNG images with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) |
+| `sixel` | Uses a palette of up to 256 colors and [Sixel graphics](https://vt100.net/docs/vt3xx-gp/chapter14.html) |
+| `quadrant`, `halfblock`, `braille`, `cells` | Draws the page using only colored character cells |
+
+| Kitty | Sixel |
+| --- | --- |
+| ![Kitty output](docs/images/kitty.png) | ![Sixel output](docs/images/sixel.png) |
+
+_The same page reconstructed from live image transfers with Kitty’s native screen parser
+and libsixel. The images show the graphics area without the text status bar._
+
+Automatic selection recognizes Kitty, Ghostty and common Sixel hints such as `TERM=foot`.
+An interactive 256-color or truecolor terminal with JavaScript enabled normally gets
+hybrid mode when no graphics protocol is advertised. Auto selection avoids image protocols
+in multiplexers, pipes and snapshots. Explicitly choose `--renderer sixel` or `--renderer kitty`
+only on a compatible terminal. Some terminals do not report pixel dimensions. TermGlide
+then assumes 8 × 16 pixels per cell, which can affect Sixel sizing and mouse alignment.
+
+Hybrid mode measures visible text runs in the main document. Transformed, overlapping,
+clipped or densely packed text may remain graphical. Use `--reader` for continuous reading
+or `--renderer quadrant` for a purely graphical cell view. For snapshots and pipes,
+`hybrid` uses the quadrant renderer. Run `termglide doctor` in your terminal to check the
+selected mode and Chrome installation.
 
 ## Requirements
 
@@ -34,15 +65,9 @@ extensions, credential import, synchronization, or a remote-browser mode.
 - A local Google Chrome, Chromium, or compatible Chromium executable.
 - An xterm-compatible TTY for interactive mode.
 
-Run the environment check first:
+If Chrome is installed outside the usual locations, pass `--browser-executable /absolute/path/to/chrome`.
 
-```console
-cargo run --locked -p termglide -- doctor
-```
-
-Use `--browser-executable /absolute/path/to/chrome` if automatic discovery cannot find the browser.
-
-## Build and run
+## Build from source
 
 ```console
 cargo build --locked --release -p termglide
@@ -51,22 +76,69 @@ cargo build --locked --release -p termglide
 ./target/release/termglide "terminal browser projects"
 ```
 
-Interactive controls are shown in the status bar:
+## Tabs and commands
 
-- `g`: open the address bar
-- `+` / `-`: zoom in or out
-- `l`: reload
-- `Tab` / `Enter`: move focus and activate
-- arrow keys / `Page Up` / `Page Down`: scroll
-- `Ctrl-C`: quit
+| Action | Keys |
+| --- | --- |
+| Search tabs and commands in English or Korean | `Ctrl-K` or `F4` |
+| Create or close a tab | `Ctrl-T`, `Ctrl-W` |
+| Next or previous tab | `Ctrl-N`, `Ctrl-P` or `Ctrl-PageDown`, `Ctrl-PageUp` |
+| Jump to a tab | `Alt-1` through `Alt-9` or click its title |
+| Open the selected link or address in a new tab | `Alt-Enter` |
+| Reopen the most recently closed URL | `Alt-U` |
 
-Automation examples:
+The default start prompt runs before Chrome launches. Use `--tab URL` up to 15 times
+alongside the primary address. Each extra tab loads on first selection. A session can
+hold up to 16 tabs, including pages opened by websites. Changing tabs keeps live page
+state, the address draft, zoom and reading position. Closing a tab discards its page
+state. Reopening its URL starts a fresh navigation. Closing the last tab exits.
+
+## Browse from the keyboard
+
+Run `termglide` without a URL to open the address bar on the default start screen.
+Type a URL, a local address such as `localhost:3000`, or a search phrase. The address bar and
+CLI use the same search provider. Use arrows, Home, End, Delete and Backspace to edit text.
+`Ctrl-U` clears the line. Pasting never submits an address automatically.
+
+| Action | Keys |
+| --- | --- |
+| Open the address bar | `g` or `Ctrl-L` |
+| Open a readable snapshot | `r` or `F2` |
+| Search the snapshot | `/`, type a query, then `Enter`. Use `n` and `N` to cycle through hits |
+| Browse links | `f` or `F3`, type to filter, then arrows and `Enter` |
+| Back and forward | `[` and `]`, or `Alt-Left` and `Alt-Right` |
+| Zoom with the default viewport | `+` and `-` |
+| Reload the page | `l` or `Ctrl-R` |
+| Move focus and activate | `Tab`, `Shift-Tab` and `Enter` |
+| Scroll | Arrows, Page Up, Page Down or the mouse wheel |
+| Show help or close a panel | `?` or `F1` for help, `Esc` to close |
+| Quit | `Ctrl-C` |
+
+When an editable field has focus, printable shortcuts go to the page. Use the function keys
+or `Ctrl-L` in a form. The last terminal row is reserved for local controls.
+
+The reader wraps the main document’s rendered text to the terminal width. On a page with
+one substantial article, it tries to start at that article. Press `Home` to see earlier
+content, including menus. The reader keeps a snapshot
+of up to 128 KiB. Close and reopen the reader to refresh it after a page update. The link
+picker examines the first 2,000 document links and lists up to 200 visible HTTP(S) destinations.
+Opening a link navigates the current tab to its URL. For buttons and script-driven controls,
+use the graphical page.
+Use `--renderer halfblock` or `--renderer cells` if your font lacks the block glyphs.
+
+## Automation
+
+When piped, `termglide --reader URL` writes the same plain text as `dump --format text`.
+A text dump over the output limit fails before writing any partial text.
 
 ```console
+termglide dump --format text https://example.com
 termglide inspect https://example.com
 termglide dump --format dom https://example.com
 termglide dump --format accessibility https://example.com
 termglide snapshot --format ansi --output page.ansi https://example.com
+termglide --renderer kitty snapshot --format ansi --output page.kitty https://example.com
+termglide --renderer sixel snapshot --format ansi --output page.six https://example.com
 ```
 
 Run `termglide --help` for the complete CLI contract.

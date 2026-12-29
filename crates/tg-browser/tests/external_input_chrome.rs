@@ -7,7 +7,7 @@ use tg_browser::{
 };
 use tg_core::Cancellation;
 use tg_network::{CdpLimits, CdpSession};
-use tg_terminal::{InputEvent, Modifiers, MouseButton};
+use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, MouseButton};
 use url::Url;
 
 const FIXTURE_URL: &str = "data:text/html,%3C!doctype%20html%3E%3Cmeta%20charset=utf-8%3E%3Cstyle%3Ebody%7Bmargin:0;padding:16px%7Dinput%7Bdisplay:block;width:160px;height:28px%7Dbutton%7Bdisplay:block;margin-top:8px;width:100px;height:32px%7D%3C/style%3E%3Cinput%20id=entry%20aria-label=entry%3E%3Cbutton%20id=commit%20type=button%3Ecommit%3C/button%3E%3Coutput%20id=state%3Eidle%3C/output%3E%3Cscript%3Edocument.getElementById(%22commit%22).addEventListener(%22click%22,()%3D%3E%7Bdocument.getElementById(%22state%22).textContent%3Ddocument.getElementById(%22entry%22).value%7D)%3C/script%3E";
@@ -91,6 +91,32 @@ async fn exercise_input(endpoint: &str) -> Result<(), Box<dyn Error>> {
             .await?;
         assert_eq!(text_dispatch.sent_actions(), 1);
 
+        // A canceled keydown must not insert text. Space must insert exactly once.
+        target
+            .runtime_evaluate(
+                "document.getElementById('entry').onkeydown = e => { if (e.key === 'x') e.preventDefault() }",
+                true,
+            )
+            .await?;
+        for character in ['x', ' ', '한', '글'] {
+            for kind in [KeyEventKind::Press, KeyEventKind::Release] {
+                adapter
+                    .dispatch(
+                        &mut target,
+                        &InputEvent::Key {
+                            code: KeyCode::Character(character),
+                            modifiers: Modifiers::empty(),
+                            kind,
+                            shifted_key: None,
+                            base_layout_key: None,
+                            text: (kind == KeyEventKind::Press).then(|| character.to_string()),
+                        },
+                        &input_cancellation,
+                    )
+                    .await?;
+            }
+        }
+
         let input_state = target
             .runtime_evaluate(
                 "({focused:document.activeElement===document.getElementById('entry'),value:document.getElementById('entry').value})",
@@ -110,7 +136,7 @@ async fn exercise_input(endpoint: &str) -> Result<(), Box<dyn Error>> {
                 .result
                 .pointer("/value/value")
                 .and_then(Value::as_str),
-            Some("adapter")
+            Some("adapter 한글")
         );
 
         for pressed in [true, false] {
@@ -130,7 +156,7 @@ async fn exercise_input(endpoint: &str) -> Result<(), Box<dyn Error>> {
         assert!(click_state.exception_details.is_none());
         assert_eq!(
             click_state.result.get("value").and_then(Value::as_str),
-            Some("adapter")
+            Some("adapter 한글")
         );
 
         let screenshot = target.capture_screenshot().await?;

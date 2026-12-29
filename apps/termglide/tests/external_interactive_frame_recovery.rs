@@ -118,12 +118,18 @@ fn public_interactive_frame_adapter_preserves_lkg_across_hostile_frames_and_reco
     let clock = VirtualClock::new(SystemTime::UNIX_EPOCH);
     let transaction_control = control(&active, &clock);
     let ansi = capabilities(ColorLevel::Ansi256);
-    let mut frame_adapter = adapter(ansi, Backend::Cells, 8, 4, 200)?;
+    // Use the exact cost of one solid frame. A fixed historical byte budget
+    // can also fit the checkerboard as the ANSI encoder becomes more compact.
+    let budget = adapter(ansi, Backend::Cells, 8, 4, 4096)?
+        .project_next_png_base64_controlled(BLACK_PNG_BASE64, &transaction_control)?
+        .output()
+        .len();
+    let mut frame_adapter = adapter(ansi, Backend::Cells, 8, 4, budget)?;
 
     let baseline_output =
         frame_adapter.project_next_png_base64_controlled(BLACK_PNG_BASE64, &transaction_control)?;
     assert!(!baseline_output.is_identical());
-    assert!(baseline_output.output().len() <= 200);
+    assert_eq!(baseline_output.output().len(), budget);
     let last_good = frame_adapter
         .previous()
         .cloned()
