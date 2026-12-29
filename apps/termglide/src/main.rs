@@ -77,6 +77,9 @@ struct Cli {
     /// Start in the text reader, or emit plain text when piped
     #[arg(long)]
     reader: bool,
+    /// Pause page tasks in background tabs until you return (interactive only)
+    #[arg(long)]
+    freeze_background: bool,
     /// Open an additional tab (repeat up to 15 times, interactive only)
     #[arg(long, value_name = "URL_OR_QUERY")]
     tab: Vec<String>,
@@ -281,6 +284,8 @@ enum AppError {
     DataLimit,
     #[error("--tab requires an interactive terminal")]
     TabsRequireTerminal,
+    #[error("--freeze-background requires an interactive terminal")]
+    FreezeRequiresTerminal,
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -291,6 +296,7 @@ impl AppError {
             Self::Config(_)
             | Self::InvalidScale
             | Self::DataLimit
+            | Self::FreezeRequiresTerminal
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -376,6 +382,9 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     if !cli.tab.is_empty() && !is_interactive_request(&cli) {
         return Err(AppError::TabsRequireTerminal);
     }
+    if cli.freeze_background && !is_interactive_request(&cli) {
+        return Err(AppError::FreezeRequiresTerminal);
+    }
     let runtime = runtime_options(&cli)?;
     if matches!(cli.command, Some(Command::Doctor)) {
         return print_doctor(&cli, &runtime).await;
@@ -399,6 +408,7 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
                 hybrid: runtime.hybrid,
                 custom_viewport: cli.viewport.is_some(),
                 initial_tabs,
+                freeze_background: cli.freeze_background,
             },
         )
         .await?;

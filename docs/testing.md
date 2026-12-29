@@ -15,8 +15,11 @@ cargo build --locked --release -p termglide
 The integration tests use local loopback fixtures. Tests that require Chrome return without running
 when no executable is discovered, so a green test command alone does not prove browser readiness.
 
-The separate Chrome integration job on Ubuntu checks that Chrome is available before
-running the live terminal and multi-tab tests. This check is required for promotion to main.
+Both Ubuntu jobs run `bash .github/scripts/check-chrome.sh` to require working Chrome.
+A cold-start timeout gets one more attempt with a new temporary profile. Other startup
+errors stop immediately. The tests themselves run once. The Chrome integration check
+is required for promotion to main. On macOS run `bash .github/scripts/test-sign-macos.sh`
+to test signing with mock tools and no distribution credentials.
 
 ## Browser runtime check
 
@@ -79,3 +82,12 @@ selecting that tab.
 The live terminal test is Unix-only. It uses an actual PTY and local Chrome, checks
 protocol framing, image cleanup, Korean text, keyboard and mouse updates, and terminal
 restoration. It does not require a graphical desktop or a separate emulator installation.
+
+
+## Background resource checks
+
+Use `--freeze-background` with two tabs, edit a local form, switch tabs and return.
+Confirm the first document resumes with the same field value. Open **Unload inactive
+tabs** from the command palette, cancel and verify that both documents remain intact.
+Repeat with disposable pages and confirm with `Y`. The selected tab must keep its
+state. A tab marked idle must reopen from its original URL when selected.

@@ -85,8 +85,12 @@ impl ExternalInteractiveState {
     pub(super) fn draw_controls(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
         let controls = &self.controls;
         self.tabs.strip(out, self.columns, self.screen_rows)?;
-        if self.palette_visible() {
-            let hint = " Commands   Enter Run   Esc Back   Ctrl-C Quit ";
+        if let Some(palette) = &self.tabs.palette {
+            let hint = if palette.confirming() {
+                " Esc Cancel   Ctrl-C Quit "
+            } else {
+                " Commands   Enter Run   Esc Back   Ctrl-C Quit "
+            };
             return write!(
                 out,
                 "\x1b[{};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",

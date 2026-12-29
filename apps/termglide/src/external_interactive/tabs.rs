@@ -24,6 +24,7 @@ const LIMIT: usize = 16;
 #[derive(Default)]
 pub(super) struct Tabs {
     entries: Vec<Tab>,
+    freeze_background: bool,
     active: usize,
     closed: VecDeque<Url>,
     pub(super) palette: Option<Palette>,
@@ -39,6 +40,7 @@ struct Tab {
     session: Option<String>,
     saved: Option<Controls>,
     zoom: Option<super::LayoutDensity>,
+    frozen: bool,
 }
 
 impl Tab {
@@ -50,9 +52,21 @@ impl Tab {
             session: None,
             saved: None,
             zoom: None,
+            frozen: false,
         }
     }
     fn label(&self) -> String {
+        let title = self.display_name();
+        if self.id.is_none() {
+            format!("{title} (idle)")
+        } else if self.frozen {
+            format!("{title} (paused)")
+        } else {
+            title
+        }
+    }
+
+    fn display_name(&self) -> String {
         let host = self.url.host_str().unwrap_or_default();
         if !self.title.is_empty()
             && (host.is_empty() || !self.title.starts_with(host))
@@ -89,6 +103,14 @@ fn permitted(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
+fn reload_url(info: &serde_json::Value, expected_id: &str) -> Option<Url> {
+    if info["type"] != "page" || info["targetId"].as_str() != Some(expected_id) {
+        return None;
+    }
+    permitted(info["url"].as_str()?)
+        .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "data"))
+}
+
 impl Tabs {
     pub(super) fn full(&self) -> bool {
         self.entries.len() >= LIMIT
@@ -96,7 +118,11 @@ impl Tabs {
     pub(super) fn multiple(&self) -> bool {
         self.entries.len() > 1
     }
-    pub(super) fn new(first: &Url, others: &[String]) -> Result<Self, Error> {
+    pub(super) fn new(
+        first: &Url,
+        others: &[String],
+        freeze_background: bool,
+    ) -> Result<Self, Error> {
         if others.len() >= LIMIT {
             return Err(Error::InvalidRequest { field: "tab count" });
         }
@@ -106,6 +132,7 @@ impl Tabs {
             entries.push(Tab::pending(url));
         }
         Ok(Self {
+            freeze_background,
             entries,
             ..Self::default()
         })
@@ -117,6 +144,7 @@ impl Tabs {
         for tab in &mut self.entries {
             tab.id = None;
             tab.session = None;
+            tab.frozen = false;
         }
         self.closing.clear();
         self.entries[self.active].id = Some(id);
@@ -141,6 +169,60 @@ impl Tabs {
             tab_ui::strip(out, &self.titles(), self.active, columns, screen_rows)?;
         }
         Ok(())
+    }
+
+    fn retire(&mut self, id: String) {
+        self.closing.push_back(id);
+        if self.closing.len() > LIMIT {
+            self.closing.pop_front();
+        }
+    }
+
+    // Invoked only after confirmation. Read each target just before closing it:
+    // another tab may have navigated while an earlier close was in flight.
+    async fn unload_inactive(&mut self, cdp: &mut CdpSession) -> Result<&'static str, Error> {
+        let mut released = 0;
+        let mut skipped = false;
+        for index in 0..self.entries.len() {
+            if index == self.active {
+                continue;
+            }
+            let tab = &mut self.entries[index];
+            let Some(id) = tab.id.clone() else {
+                continue;
+            };
+            let info = match cdp
+                .send("Target.getTargetInfo", json!({"targetId":id}))
+                .await
+            {
+                Ok(reply) => reply.result,
+                Err(CdpError::Protocol(_)) => {
+                    skipped = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Some(url) = reload_url(&info["targetInfo"], &id) else {
+                skipped = true;
+                continue;
+            };
+            match cdp.close_page(&id).await {
+                Ok(()) => {
+                    let title = std::mem::take(&mut tab.title);
+                    *tab = Tab::pending(url);
+                    tab.title = title;
+                    self.retire(id);
+                    released += 1;
+                }
+                Err(CdpError::Protocol(_)) => skipped = true,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(match (released, skipped) {
+            (0, _) => "No inactive pages unloaded",
+            (_, true) => "Some inactive pages unloaded",
+            _ => "Inactive pages unloaded",
+        })
     }
 
     fn remember(&mut self, url: Url) {
@@ -256,10 +338,12 @@ impl State {
         let index = added
             .or(current)
             .unwrap_or(old_index.min(self.tabs.entries.len() - 1));
-        if current == Some(index) && self.rows == self.tabs.rows(self.screen_rows) {
+        // A background page may close itself without changing the tab strip's
+        // height. Discard the palette's old index mapping in that case too.
+        let dismissed = self.tabs.palette.take().is_some();
+        if !dismissed && current == Some(index) && self.rows == self.tabs.rows(self.screen_rows) {
             return Ok(Action::Controls);
         }
-        self.tabs.palette = None;
         self.select_tab(engine, index, current.is_some(), cancel, clock)
             .await
     }
@@ -297,6 +381,18 @@ impl State {
             target.page_enable().await?;
             tab.session = Some(target.session_id().to_string());
         }
+        if tab.frozen {
+            let session = tab.session.as_deref().ok_or(Error::StateUnavailable)?;
+            engine
+                .cdp
+                .send_in_session(
+                    session,
+                    "Page.setWebLifecycleState",
+                    json!({"state":"active"}),
+                )
+                .await?;
+            tab.frozen = false;
+        }
         engine.cdp.activate_page(id).await?;
         engine.target_session_id = tab.session.clone().ok_or(Error::StateUnavailable)?;
         if changed {
@@ -313,6 +409,29 @@ impl State {
             self.layout_density = tab.zoom.or(self.default_density);
         }
         self.tabs.active = index;
+        // Chrome freezes only background targets. Keep a single active renderer
+        // and resume a frozen page before requesting a new screenshot from it.
+        if save && changed && self.tabs.freeze_background {
+            let previous = &mut self.tabs.entries[old];
+            if let Some(session) = &previous.session {
+                match engine
+                    .cdp
+                    .send_in_session(
+                        session,
+                        "Page.setWebLifecycleState",
+                        json!({"state":"frozen"}),
+                    )
+                    .await
+                {
+                    Ok(_) => previous.frozen = true,
+                    Err(CdpError::Protocol(_)) => {
+                        self.tabs.freeze_background = false;
+                        self.controls.notice = Some("Background pause unavailable");
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         let rows = self.tabs.rows(self.screen_rows);
         let (viewport, input) = self.prepare_resize(self.columns, rows)?;
         let mut target = engine.cdp.session(engine.target_session_id.clone())?;
@@ -325,7 +444,11 @@ impl State {
         self.invalidate_image();
         if created && self.target.as_str() != ABOUT_BLANK {
             let url = self.target.clone();
+            // Navigation clears old notices. Preserve the result of this switch
+            // unless the navigation itself failed and needs the user's attention.
+            let switch_notice = self.controls.notice.take();
             controls::navigate(engine, self, url).await?;
+            self.controls.notice = self.controls.notice.or(switch_notice);
         }
         Ok(Action::Render)
     }
@@ -362,10 +485,7 @@ impl State {
             .clone()
             .ok_or(Error::StateUnavailable)?;
         engine.cdp.close_page(&id).await?;
-        self.tabs.closing.push_back(id);
-        if self.tabs.closing.len() > LIMIT {
-            self.tabs.closing.pop_front();
-        }
+        self.tabs.retire(id);
         self.tabs.remember(self.target.clone());
         self.tabs.entries.remove(old);
         let index = old.min(self.tabs.entries.len() - 1);
@@ -511,6 +631,14 @@ pub(super) async fn route(
                 state.select_tab(engine, index, true, cancel, clock).await?
             }
         }
+        Command::Unload => {
+            if tab_ui::can_show_warning(state.columns, rows) {
+                state.controls.notice = Some(state.tabs.unload_inactive(&mut engine.cdp).await?);
+            } else {
+                state.controls.notice = Some("Enlarge the terminal to unload tabs");
+            }
+            Action::Render
+        }
         Command::Quit => Action::Quit,
         Command::Address => {
             state.controls.address = Some(Default::default());
@@ -561,4 +689,28 @@ pub(super) async fn route(
     } else {
         action
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unload_keeps_only_a_matching_and_reloadable_page_url() {
+        let mut info =
+            json!({"type":"page","targetId":"a","url":"https://example.org/new#section"});
+        assert_eq!(
+            reload_url(&info, "a").as_ref().map(Url::as_str),
+            Some("https://example.org/new#section")
+        );
+        assert!(reload_url(&info, "different").is_none());
+        for unsupported in [
+            "blob:https://example.org/id",
+            "about:blank",
+            "https://user:pass@example.org",
+        ] {
+            info["url"] = json!(unsupported);
+            assert!(reload_url(&info, "a").is_none());
+        }
+    }
 }

@@ -39,11 +39,29 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.92.0
       - name: Build release binary
         run: cargo build --locked --release -p termglide
+      - name: Verify the executable matches the release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          actual="$(./target/release/termglide --version)"
+          [[ "$RELEASE_TAG" == "v${actual#termglide }" ]]
+      - name: Sign and notarize the Apple Silicon binary when configured
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash .github/scripts/sign-macos.sh target/release/termglide
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -63,8 +81,9 @@ jobs:
           Compress-Archive -Path "target/release/termglide.exe" -DestinationPath $archive
           (Get-FileHash -Algorithm SHA256 $archive).Hash + "  " + $archive | Out-File -Encoding ascii "SHA256SUMS-${{ matrix.dist }}"
       - name: Attach binaries to release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
+          fail_on_unmatched_files: true
           files: |
             termglide-${{ matrix.dist }}.${{ matrix.ext }}
             SHA256SUMS-${{ matrix.dist }}

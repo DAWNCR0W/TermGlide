@@ -32,10 +32,12 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use url::Url;
 
-const CDP_TIMEOUT: Duration = Duration::from_secs(2);
+// The same connection handles Chrome startup, navigation, the deliberate
+// stalled load, and recovery. Match the other live Chrome fixtures.
+const CDP_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_HEADER_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
-const JOURNEY_TIMEOUT: Duration = Duration::from_secs(12);
+const JOURNEY_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_CONNECTIONS: usize = 8;
@@ -171,7 +173,9 @@ async fn exercise_http_recovery_journey(
     endpoint: &str,
     fixture: &mut LoopbackFixture,
 ) -> TestResult {
-    let mut session = CdpSession::connect(endpoint, cdp_limits()).await?;
+    let mut session = CdpSession::connect(endpoint, cdp_limits())
+        .await
+        .map_err(|error| test_error(format!("CDP connection failed: {error}")))?;
     let operation = match timeout(
         JOURNEY_TIMEOUT,
         run_http_recovery_journey(&mut session, fixture),
@@ -210,7 +214,10 @@ async fn run_http_recovery_journey(
     assert_recovery_state(&current_recovery_state(&mut target).await?)?;
     let attached_session = target.session_id().to_owned();
 
-    let stalled = target.navigate(stalled_url.as_str()).await?;
+    let stalled = target
+        .navigate(stalled_url.as_str())
+        .await
+        .map_err(|error| test_error(format!("stalled page navigation failed: {error}")))?;
     ensure(
         stalled.error_text.is_none(),
         format!(
@@ -245,12 +252,18 @@ async fn navigate_and_wait(
     url: &str,
     label: &str,
 ) -> TestResult {
-    let navigation = target.navigate(url).await?;
+    let navigation = target
+        .navigate(url)
+        .await
+        .map_err(|error| test_error(format!("{label} navigation failed: {error}")))?;
     ensure(
         navigation.error_text.is_none(),
         format!("{label} navigation failed: {:?}", navigation.error_text),
     )?;
-    target.wait_for_load().await?;
+    target
+        .wait_for_load()
+        .await
+        .map_err(|error| test_error(format!("{label} load failed: {error}")))?;
     Ok(())
 }
 
