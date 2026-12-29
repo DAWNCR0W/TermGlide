@@ -103,6 +103,14 @@ fn permitted(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
+fn reload_url(info: &serde_json::Value, expected_id: &str) -> Option<Url> {
+    if info["type"] != "page" || info["targetId"].as_str() != Some(expected_id) {
+        return None;
+    }
+    permitted(info["url"].as_str()?)
+        .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "data"))
+}
+
 impl Tabs {
     pub(super) fn full(&self) -> bool {
         self.entries.len() >= LIMIT
@@ -170,11 +178,9 @@ impl Tabs {
         }
     }
 
-    // Invoked only after the explicit warning in the command palette. Re-read
-    // current URLs before closing targets so that a pending navigation cannot
-    // silently replace a tab with a stale address or a non-replayable blob.
+    // Invoked only after confirmation. Read each target just before closing it:
+    // another tab may have navigated while an earlier close was in flight.
     async fn unload_inactive(&mut self, cdp: &mut CdpSession) -> Result<&'static str, Error> {
-        let pages = cdp.page_targets().await?;
         let mut released = 0;
         let mut skipped = false;
         for index in 0..self.entries.len() {
@@ -185,12 +191,18 @@ impl Tabs {
             let Some(id) = tab.id.clone() else {
                 continue;
             };
-            let Some(url) = pages
-                .iter()
-                .find(|p| p.target_id == id)
-                .and_then(|p| permitted(&p.url))
-                .filter(|url| matches!(url.scheme(), "http" | "https" | "file" | "data"))
-            else {
+            let info = match cdp
+                .send("Target.getTargetInfo", json!({"targetId":id}))
+                .await
+            {
+                Ok(reply) => reply.result,
+                Err(CdpError::Protocol(_)) => {
+                    skipped = true;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Some(url) = reload_url(&info["targetInfo"], &id) else {
                 skipped = true;
                 continue;
             };
@@ -432,7 +444,11 @@ impl State {
         self.invalidate_image();
         if created && self.target.as_str() != ABOUT_BLANK {
             let url = self.target.clone();
+            // Navigation clears old notices. Preserve the result of this switch
+            // unless the navigation itself failed and needs the user's attention.
+            let switch_notice = self.controls.notice.take();
             controls::navigate(engine, self, url).await?;
+            self.controls.notice = self.controls.notice.or(switch_notice);
         }
         Ok(Action::Render)
     }
@@ -673,4 +689,28 @@ pub(super) async fn route(
     } else {
         action
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unload_keeps_only_a_matching_and_reloadable_page_url() {
+        let mut info =
+            json!({"type":"page","targetId":"a","url":"https://example.org/new#section"});
+        assert_eq!(
+            reload_url(&info, "a").as_ref().map(Url::as_str),
+            Some("https://example.org/new#section")
+        );
+        assert!(reload_url(&info, "different").is_none());
+        for unsupported in [
+            "blob:https://example.org/id",
+            "about:blank",
+            "https://user:pass@example.org",
+        ] {
+            info["url"] = json!(unsupported);
+            assert!(reload_url(&info, "a").is_none());
+        }
+    }
 }

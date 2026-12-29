@@ -45,12 +45,15 @@ const MEASURE: &str = r#"(() => {
         const clip = {left: 0, top: 0, right: width, bottom: height};
         let bg = null;
         let opacity = 0;
+        let transformed = false;
         for (let p = el, depth = 0; p && depth < 64; p = p.parentElement, depth++) {
             const s = style(p);
             if (s.backgroundImage !== 'none' || s.opacity !== '1' || s.filter !== 'none' ||
                 s.mixBlendMode !== 'normal' || s.clipPath !== 'none' ||
                 s.maskImage !== 'none' || s.webkitTextSecurity !== 'none' ||
                 s.clip !== 'auto' || s.webkitLineClamp !== 'none' || !axisAligned(s)) return null;
+            // Placeholder padding and canvas metrics are in untransformed CSS pixels.
+            transformed ||= s.transform !== 'none' || s.scale !== 'none';
             if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
                 // Preserve the browser's own truncation indicators.
                 if (s.textOverflow !== 'clip') return null;
@@ -80,7 +83,7 @@ const MEASURE: &str = r#"(() => {
             }
             if (!p.parentElement) {
                 const channels = (bg || [0,0,0]).map(c => Math.round(c + 255 * (1 - opacity)));
-                return {fg, bg: 'rgb(' + channels.join(', ') + ')', clip};
+                return {fg, bg: 'rgb(' + channels.join(', ') + ')', clip, transformed};
             }
         }
         return null;
@@ -135,7 +138,7 @@ const MEASURE: &str = r#"(() => {
         const palette = geometryFor(el);
         if (!palette) continue;
         if (field) {
-            if (s.transform !== 'none' || s.scale !== 'none') continue;
+            if (palette.transformed) continue;
             if (!el.matches(':placeholder-shown') || !el.placeholder || el.type === 'password') continue;
             const bounds = el.getBoundingClientRect();
             const x = bounds.x + el.clientLeft + parseFloat(s.paddingLeft);
@@ -316,21 +319,6 @@ impl TextLayer {
             {
                 continue;
             }
-            // Hit testing skips overlays with pointer-events:none. Require some
-            // evidence of ink on the raster before restoring a run over a flat
-            // background. Synthetic surfaces can have unset colors.
-            let painted = (top..end).any(|r| {
-                surface.cells()[r * columns + first..r * columns + last]
-                    .iter()
-                    .any(|cell| {
-                        (cell.foreground == Color::Default && cell.background == Color::Default)
-                            || ((cell.foreground != bg || cell.background != bg)
-                                && is_text_raster(cell, fg, bg))
-                    })
-            });
-            if !painted {
-                continue;
-            }
             let mut cells = Vec::new();
             let mut valid = true;
             for grapheme in text.graphemes(true) {
@@ -346,6 +334,35 @@ impl TextLayer {
                 cells.push((cell, grapheme.width()));
             }
             if !valid || cells.iter().map(|(_, w)| *w).sum::<usize>() != length {
+                continue;
+            }
+            // Hit testing skips overlays with pointer-events:none. Confirm ink
+            // across the measured text, even when glyphs are wider or narrower
+            // than the terminal cells that will eventually display them.
+            let mut offset = 0;
+            let painted = cells.iter().all(|(cell, width)| {
+                let next = offset + width;
+                let left = (x + (right - x) * offset as f64 / length as f64).floor() as usize;
+                let edge = (x + (right - x) * next as f64 / length as f64).ceil() as usize;
+                offset = next;
+                let left = left.min(columns);
+                let edge = edge.min(columns);
+                if left >= edge {
+                    return false;
+                }
+                cell.grapheme.trim().is_empty()
+                    || (top..end).any(|r| {
+                        surface.cells()[r * columns + left..r * columns + edge]
+                            .iter()
+                            .any(|cell| {
+                                (cell.foreground == Color::Default
+                                    && cell.background == Color::Default)
+                                    || ((cell.foreground != bg || cell.background != bg)
+                                        && is_text_raster(cell, fg, bg))
+                            })
+                    })
+            });
+            if !painted {
                 continue;
             }
             let blank = Cell {
@@ -486,7 +503,21 @@ mod tests {
             <div style="top:320px">Behind</div>
             <div class=cover style="top:320px; pointer-events:none"></div>
             <div style="top:350px; width:6ch; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:1">Short Clamped</div>
-            <div style="top:400px"><input style="width:32px" placeholder="TooWide"></div>"#;
+            <div style="top:400px"><input style="width:32px" placeholder="TooWide"></div>
+            <section style="position:absolute;left:300px;top:20px;transform-origin:top left;transform:scale(1.3)">
+                <section><input placeholder="Scaled" style="padding:10px"></section>
+            </section>
+            <section style="position:absolute;left:300px;top:95px;transform-origin:top left;scale:1.3">
+                <input placeholder="Individual" style="padding:10px">
+            </section>
+            <section style="position:absolute;left:300px;top:165px">
+                <input placeholder="Search" style="padding:10px">
+            </section>
+            <div style="top:200px;left:315px">VisibleCovered</div>
+            <div class=cover style="top:200px;left:calc(315px + 7ch);pointer-events:none"></div>
+            <div style="top:260px;left:315px">StartHiddenEnd</div>
+            <div class=cover style="top:260px;left:calc(315px + 5ch);width:6ch;pointer-events:none"></div>
+            <div style="top:315px;left:315px">VisiblePlain</div>"#;
         let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -505,12 +536,11 @@ mod tests {
             .await?;
         page.wait_for_load().await?;
         let layer = TextLayer::capture(&mut page).await?;
-        assert!(
-            !layer
-                .runs
-                .iter()
-                .any(|r| r.text.contains("Clamped") || r.text.contains("TooWide"))
-        );
+        assert!(!layer.runs.iter().any(|r| matches!(
+            r.text.as_str(),
+            "Scaled" | "Individual" | "TooWide"
+        ) || r.text.contains("Clamped")));
+        assert!(layer.runs.iter().any(|r| r.text == "Search"));
         let png = page.capture_screenshot().await?;
         cdp.close().await?;
         engine.shutdown()?;
@@ -534,11 +564,63 @@ mod tests {
             .collect();
         assert!(text.contains("이동"), "{text}");
         assert!(text.contains("VisibleXX"), "{text}");
+        assert!(text.contains("VisiblePlain"), "{text}");
+        assert!(!text.contains("Covered"), "{text}");
+        assert!(!text.contains("Hidden"), "{text}");
         for forbidden in [
             "hidden", "Tilted", "Obscured", "Masked", "Private", "Secret", "Draft", "Behind",
         ] {
             assert!(!text.contains(forbidden), "{forbidden}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_ink_cannot_restore_a_covered_word() -> Result<(), SurfaceError> {
+        let layer = TextLayer {
+            width: 98,
+            height: 15,
+            runs: vec![run("VisibleCovered", 0.0, 98.0)],
+        };
+        for covered in [0..0, 7..14, 4..9] {
+            let mut grid = Surface::new(14, 1, 14)?;
+            for x in 0..14 {
+                let mut cell = Cell::new(" ")?;
+                cell.background = Color::Rgb(255, 255, 255);
+                cell.foreground = if covered.contains(&x) {
+                    cell.background
+                } else {
+                    Color::Rgb(1, 2, 3)
+                };
+                grid.put_cell(x, 0, cell)?;
+            }
+            let original = grid.clone();
+            layer.overlay(&mut grid)?;
+            if covered.is_empty() {
+                assert_eq!(
+                    grid.cells()
+                        .iter()
+                        .map(|c| c.grapheme.as_str())
+                        .collect::<String>(),
+                    "VisibleCovered"
+                );
+            } else {
+                assert_eq!(grid, original);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graphemes_with_a_different_combined_width_stay_graphical() -> Result<(), SurfaceError> {
+        let mut grid = Surface::new(2, 1, 2)?;
+        let layer = TextLayer {
+            width: 14,
+            height: 15,
+            runs: vec![run("لا", 7.0, 7.0)],
+        };
+        layer.overlay(&mut grid)?;
+        assert_eq!(grid, Surface::new(2, 1, 2)?);
         Ok(())
     }
 
