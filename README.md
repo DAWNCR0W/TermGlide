@@ -50,11 +50,16 @@ Automatic selection recognizes Kitty, Ghostty and common Sixel hints such as `TE
 An interactive 256-color or truecolor terminal with JavaScript enabled normally gets
 hybrid mode when no graphics protocol is advertised. Auto selection avoids image protocols
 in multiplexers, pipes and snapshots. Explicitly choose `--renderer sixel` or `--renderer kitty`
-only on a compatible terminal. Some terminals do not report pixel dimensions. TermGlide
-then assumes 8 × 16 pixels per cell, which can affect Sixel sizing and mouse alignment.
+only on a compatible terminal. When a terminal omits pixel dimensions, TermGlide uses
+8 × 16 pixels per cell for the missing axes. With a source build, you can override
+both dimensions if the Sixel image and mouse do not line up. For example, run
+`TERMGLIDE_CELL_SIZE=9x18 termglide --renderer sixel https://example.com` for 9 × 18
+pixel cells. The accepted width is 2–128 pixels and height is 4–256 pixels. Invalid
+values fall back to terminal measurements.
 
-Hybrid mode measures visible text runs in the main document. Transformed, overlapping,
-clipped or densely packed text may remain graphical. Use `--reader` for continuous reading
+Hybrid mode measures visible text in the main document. The source build can render
+translated and scaled labels as well as visible segments of clipped lines. Rotated,
+masked, ellipsized or densely overlapping text can remain graphical. Use `--reader` for continuous reading
 or `--renderer quadrant` for a purely graphical cell view. For snapshots and pipes,
 `hybrid` uses the quadrant renderer. Run `termglide doctor` in your terminal to check the
 selected mode and Chrome installation.
@@ -93,6 +98,21 @@ hold up to 16 tabs, including pages opened by websites. Changing tabs keeps live
 state, the address draft, zoom and reading position. Closing a tab discards its page
 state. Reopening its URL starts a fresh navigation. Closing the last tab exits.
 
+### Managing background tabs in the source build
+
+By default Chrome keeps loaded tabs live. For long sessions, run
+`termglide --freeze-background https://example.com --tab https://example.org`.
+When you switch tabs, TermGlide asks Chrome to pause tasks in the background page.
+Selecting it again resumes the same document. The tab strip marks paused pages.
+Background timers and live updates may stop until you return. See the
+[Chrome Page Lifecycle guide](https://developer.chrome.com/docs/web-platform/page-lifecycle-api).
+
+To release memory, press `Ctrl-K` and search for **Unload inactive tabs** or `메모리`.
+Press `Enter` to review the warning. Press `Esc` to cancel or `Y` to unload.
+**Unsaved changes, form values, history and reader positions in unloaded tabs are lost.**
+These tabs keep their URLs and load again when selected. The current page stays open.
+If you need to keep a page's state, use the pause option instead.
+
 ## Browse from the keyboard
 
 Run `termglide` without a URL to open the address bar on the default start screen.
@@ -116,6 +136,11 @@ CLI use the same search provider. Use arrows, Home, End, Delete and Backspace to
 
 When an editable field has focus, printable shortcuts go to the page. Use the function keys
 or `Ctrl-L` in a form. The last terminal row is reserved for local controls.
+
+In the source build, JavaScript alert, confirmation and prompt dialogs are dismissed
+so that a hidden dialog cannot block keyboard input. TermGlide never answers yes to
+a confirmation or submits prompt text. Sites that require those dialogs may need a
+desktop browser.
 
 The reader wraps the main document’s rendered text to the terminal width. On a page with
 one substantial article, it tries to start at that article. Press `Home` to see earlier
@@ -168,7 +193,7 @@ enabled = true
 ```
 
 Architecture and testing details live in [docs/architecture.md](docs/architecture.md) and
-[docs/testing.md](docs/testing.md).
+[docs/testing.md](docs/testing.md). Maintainers can configure [macOS signing and notarization](docs/macos-release.md) for future releases.
 
 ## Security
 
