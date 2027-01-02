@@ -288,6 +288,20 @@ impl Palette {
                 self.visible.push(index);
             }
         }
+        // Keep the default order for equal scores. "Chapter B" must prefer
+        // that phrase over the B in "Tab 1" and a separate "Chapter A".
+        if !query.is_empty() {
+            self.visible.sort_by_key(|&index| {
+                let search = &self.items[index].search;
+                if search.starts_with(&query) {
+                    0
+                } else if search.contains(&query) {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
         self.selected = 0;
     }
 
@@ -490,6 +504,22 @@ mod tests {
         assert!(out.starts_with(b"\x1b[24;1H"));
         assert!(out.ends_with(b"[+]\x1b[0m"));
         Ok(())
+    }
+
+    #[test]
+    fn a_contiguous_title_beats_independent_tab_and_title_matches() {
+        let mut palette = Palette::new(&["Chapter A".into(), "Chapter B".into()], 0, false);
+        palette.input(&InputEvent::Paste("chapter b".into()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Switch(1))
+        ));
+        let mut palette = Palette::new(&["Close document".into()], 0, false);
+        palette.input(&InputEvent::Paste("close".into()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Close)
+        ));
     }
 
     #[test]

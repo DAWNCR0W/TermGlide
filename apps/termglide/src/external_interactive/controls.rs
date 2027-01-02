@@ -445,6 +445,9 @@ async fn route_input(
             Ok(Action::Controls)
         }
         KeyCode::Character('l' | 'L') if ctrl => {
+            state
+                .refresh_location(&mut engine.cdp, &engine.target_session_id)
+                .await?;
             state.controls.address = Some(Location::current(&state.target));
             Ok(Action::Controls)
         }

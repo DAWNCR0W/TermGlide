@@ -1028,6 +1028,12 @@ where
                             action = Action::Controls;
                         }
                     }
+                    Ok(event) if matches!(event.method.as_str(), "Page.loadEventFired" | "Page.navigatedWithinDocument") => {
+                        if let Some(session) = event.session_id.as_deref() {
+                            state.refresh_location(&mut engine.cdp, session).await?;
+                            action = Action::Controls;
+                        }
+                    }
                     Ok(event)=>{
                         if state.metadata(&event,&engine.target_session_id) {
                             action=state.sync_tabs(engine,cancellation,&clock).await?;

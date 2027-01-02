@@ -263,6 +263,55 @@ impl State {
         !self.palette_visible() && matches!(self.controls.view, View::Page)
     }
 
+    fn update_tab(&mut self, index: usize, title: &str, raw: &str) {
+        let tab = &mut self.tabs.entries[index];
+        tab.title = title.chars().take(256).collect();
+        if let Some(url) = permitted(raw) {
+            tab.url = url.clone();
+            if index == self.tabs.active {
+                self.target = url;
+            }
+        }
+    }
+
+    // Chromium can send targetInfoChanged before the document sets its
+    // title, and omit the later notification entirely. Sample the browser's
+    // own metadata at navigation boundaries, never on every painted frame.
+    pub(super) async fn refresh_location(
+        &mut self,
+        cdp: &mut CdpSession,
+        session: &str,
+    ) -> Result<(), Error> {
+        let Some(index) = self
+            .tabs
+            .entries
+            .iter()
+            .position(|tab| tab.session.as_deref() == Some(session))
+        else {
+            return Ok(());
+        };
+        let Some(id) = self.tabs.entries[index].id.as_deref() else {
+            return Ok(());
+        };
+        let reply = match cdp
+            .send("Target.getTargetInfo", json!({"targetId":id}))
+            .await
+        {
+            Ok(reply) => reply,
+            Err(CdpError::Protocol(_)) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let info = &reply.result["targetInfo"];
+        if info["targetId"].as_str() == Some(id) && info["type"] == "page" {
+            self.update_tab(
+                index,
+                info["title"].as_str().unwrap_or_default(),
+                info["url"].as_str().unwrap_or_default(),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn metadata(&mut self, event: &CdpEvent, session_id: &str) -> bool {
         if event.method == "Target.targetInfoChanged" || event.method == "Target.targetCreated" {
             let info = &event.params["targetInfo"];
@@ -273,15 +322,11 @@ impl State {
                 .as_str()
                 .and_then(|id| self.tabs.id_index(id))
             {
-                let tab = &mut self.tabs.entries[index];
-                let title = info["title"].as_str().unwrap_or_default();
-                tab.title = title.chars().take(256).collect();
-                if let Some(url) = info["url"].as_str().and_then(permitted) {
-                    tab.url = url.clone();
-                    if index == self.tabs.active {
-                        self.target = url;
-                    }
-                }
+                self.update_tab(
+                    index,
+                    info["title"].as_str().unwrap_or_default(),
+                    info["url"].as_str().unwrap_or_default(),
+                );
             } else if event.method == "Target.targetCreated" {
                 return true;
             }
@@ -321,9 +366,11 @@ impl State {
         let current = active_id.and_then(|id| self.tabs.id_index(&id));
         let mut added = None;
         for page in pages {
-            if self.tabs.id_index(&page.target_id).is_some()
-                || self.tabs.closing.contains(&page.target_id)
-            {
+            if let Some(index) = self.tabs.id_index(&page.target_id) {
+                self.update_tab(index, &page.title, &page.url);
+                continue;
+            }
+            if self.tabs.closing.contains(&page.target_id) {
                 continue;
             }
             if self.tabs.entries.len() >= LIMIT {
@@ -572,6 +619,13 @@ pub(super) async fn route(
         state.tabs.palette = if state.palette_visible() {
             None
         } else {
+            if let Some(engine) = running.as_mut() {
+                for page in engine.cdp.page_targets().await? {
+                    if let Some(index) = state.tabs.id_index(&page.target_id) {
+                        state.update_tab(index, &page.title, &page.url);
+                    }
+                }
+            }
             Some(Palette::new(
                 &state.tabs.titles(),
                 state.tabs.active,
@@ -658,7 +712,7 @@ pub(super) async fn route(
         }
         Command::Quit => Action::Quit,
         Command::Address => {
-            state.controls.address = Some(Default::default());
+            state.controls.address = Some(super::location::Location::current(&state.target));
             Action::Controls
         }
         Command::Help => {
