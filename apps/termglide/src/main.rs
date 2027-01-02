@@ -64,6 +64,12 @@ struct Cli {
     /// Limit output size in bytes (e.g. 512KiB or 2MiB)
     #[arg(global = true, long)]
     data_limit: Option<ByteSize>,
+    /// Wait for a visible element after loading (noninteractive output)
+    #[arg(global = true, long, value_name = "CSS")]
+    wait_for: Option<String>,
+    /// Selector wait budget in milliseconds (default 10000)
+    #[arg(global=true,long,value_name="MS",value_parser=clap::value_parser!(u64).range(1..=120000))]
+    wait_timeout_ms: Option<u64>,
     /// Write diagnostic logs to a file
     #[arg(global = true, long)]
     trace: Option<PathBuf>,
@@ -93,7 +99,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show the target URL and browser metadata as JSON
+    /// Show the target URL, loaded page and browser metadata as JSON
     Inspect {
         /// URL or search phrase
         url_or_query: String,
@@ -194,6 +200,8 @@ enum DumpFormat {
     Dom,
     /// Visible page text without markup
     Text,
+    /// Visible HTTP(S) links as JSON in document order
+    Links,
     /// Plain text of the terminal cells
     Cells,
     /// Accessibility tree as JSON
@@ -296,6 +304,12 @@ enum AppError {
     FpsRequiresTerminal,
     #[error("--demo opens a page and cannot be combined with a subcommand")]
     DemoWithCommand,
+    #[error("--wait-for requires a noninteractive page output")]
+    WaitNeedsOutput,
+    #[error("--wait-timeout-ms requires --wait-for")]
+    MissingSelector,
+    #[error("serialized output exceeds the limit of {maximum} bytes")]
+    OutputLimit { maximum: usize },
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -309,6 +323,9 @@ impl AppError {
             | Self::FreezeRequiresTerminal
             | Self::FpsRequiresTerminal
             | Self::DemoWithCommand
+            | Self::WaitNeedsOutput
+            | Self::MissingSelector
+            | Self::OutputLimit { .. }
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -319,9 +336,14 @@ impl AppError {
                 | external::ExternalError::InvalidDeviceScale
                 | external::ExternalError::InvalidTerminalGeometry
                 | external::ExternalError::InvalidRenderLimits
+                | external::ExternalError::InvalidSelector
+                | external::ExternalError::InvalidWaitTimeout
                 | external::ExternalError::DomOutputLimit { .. }
                 | external::ExternalError::TextOutputLimit { .. },
             ) => 2,
+            Self::External(external::ExternalError::SelectorTimeout { .. }) => {
+                ErrorKind::NavigationLimit.automation_exit_code()
+            }
             Self::External(_) => ErrorKind::Internal.automation_exit_code(),
             Self::ExternalInteractive(
                 external_interactive::ExternalInteractiveError::InvalidLimits
@@ -391,6 +413,14 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if cli.wait_timeout_ms.is_some() && cli.wait_for.is_none() {
+        return Err(AppError::MissingSelector);
+    }
+    if cli.wait_for.is_some()
+        && (is_interactive_request(&cli) || matches!(cli.command, Some(Command::Doctor)))
+    {
+        return Err(AppError::WaitNeedsOutput);
+    }
     if cli.demo && cli.command.is_some() {
         return Err(AppError::DemoWithCommand);
     }
@@ -442,12 +472,20 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
         _ => None,
     };
     let request = external_request(cli, runtime, &target, graphics, false);
-    let page = external::render_for_output(
+    let wait = cli
+        .wait_for
+        .as_ref()
+        .map(|selector| external::SelectorWait {
+            selector: selector.clone(),
+            timeout: std::time::Duration::from_millis(cli.wait_timeout_ms.unwrap_or(10_000)),
+        });
+    let page = external::render_when_ready(
         request,
         graphics.map_or(output, external::ExternalOutputKind::Graphics),
+        wait.as_ref(),
     )
     .await?;
-    dispatch_external_output(cli, &page)
+    dispatch_external_output(cli, &page, runtime.limits.max_bytes)
 }
 
 fn is_interactive_request(cli: &Cli) -> bool {
@@ -784,6 +822,10 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             ..
         }) => external::ExternalOutputKind::DumpText,
         Some(Command::Dump {
+            format: DumpFormat::Links,
+            ..
+        }) => external::ExternalOutputKind::DumpLinks,
+        Some(Command::Dump {
             format: DumpFormat::Accessibility,
             ..
         }) => external::ExternalOutputKind::DumpAccessibility,
@@ -795,6 +837,7 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
 fn dispatch_external_output(
     cli: &Cli,
     page: &external::ExternalRenderedPage,
+    maximum: usize,
 ) -> Result<(), AppError> {
     let write_text = || {
         let text = page
@@ -810,12 +853,17 @@ fn dispatch_external_output(
                 url: &'a str,
                 engine: &'static str,
                 browser: &'a external::ExternalBrowserMetadata,
+                page: &'a Option<external::PageMetadata>,
             }
-            write_json_stdout(&Inspection {
-                url: &page.target,
-                engine: "chrome",
-                browser: &page.browser,
-            })
+            write_json_stdout(
+                &Inspection {
+                    url: &page.target,
+                    engine: "chrome",
+                    browser: &page.browser,
+                    page: &page.page,
+                },
+                maximum,
+            )
         }
         Some(Command::Snapshot { format, output, .. }) => match format {
             SnapshotFormat::Cells => write_atomic(output, page.cell_text()?.as_bytes()),
@@ -825,12 +873,13 @@ fn dispatch_external_output(
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
             DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
             DumpFormat::Text => write_text(),
+            DumpFormat::Links => write_json_stdout(&page.links, maximum),
             DumpFormat::Accessibility => {
                 let tree = page
                     .accessibility
                     .as_ref()
                     .ok_or(external::ExternalError::MissingAccessibilityTree)?;
-                write_json_stdout(tree)
+                write_json_stdout(tree, maximum)
             }
         },
         Some(Command::Doctor) => Ok(()),
@@ -846,9 +895,12 @@ fn write_stdout(bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), AppError> {
+fn write_json_stdout<T: Serialize>(value: &T, maximum: usize) -> Result<(), AppError> {
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
+    if bytes.len() > maximum {
+        return Err(AppError::OutputLimit { maximum });
+    }
     write_stdout(&bytes)
 }
 
@@ -897,7 +949,7 @@ async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppErro
         },
         external_chrome: doctor_external_chrome(cli.browser_executable.clone()).await,
     };
-    write_json_stdout(&report)
+    write_json_stdout(&report, runtime.limits.max_bytes)
 }
 
 async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> ExternalChromeDoctor {

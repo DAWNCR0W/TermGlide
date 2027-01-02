@@ -34,7 +34,8 @@ fn chrome_cli_e2e_dumps_dom_and_fails_closed_on_dom_quota() -> TestResult {
 
     let mut temp_root = TestTempRoot::new()?;
     let checks = run_dom_checks(&executable, temp_root.path())
-        .and_then(|()| run_visible_text_checks(&executable, temp_root.path()));
+        .and_then(|()| run_visible_text_checks(&executable, temp_root.path()))
+        .and_then(|()| run_ready_checks(&executable, temp_root.path()));
     let cleanup = temp_root.verify_empty_and_remove();
 
     match (checks, cleanup) {
@@ -114,6 +115,68 @@ fn run_visible_text_checks(executable: &Path, temp_root: &Path) -> TestResult {
     let quota = run_bounded_child(quota, "visible text quota")?;
     require_failure_with_stderr(&quota, "visible text quota", "exceeds the output limit")?;
     assert!(quota.stdout.bytes.is_empty());
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_ready_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    let document = r#"<!doctype html><meta charset="utf-8">
+        <a hidden class="ready" href="https://example.com/hidden">Hidden</a>
+        <a href="mailto:test@example.com">Mail</a>
+        <a href="https://user:pass@example.com/">Credentials</a>
+        <script>
+        document.querySelectorAll=()=>{throw Error('page override')};
+        setTimeout(()=>{
+            const a=document.createElement('a');
+            a.href='https://example.com/guide';
+            a.className='ready';
+            a.innerText='한글';
+            document.body.append(a);
+        },200);
+        </script>"#;
+    let url = format!(
+        "data:text/html;charset=utf-8,{}",
+        url::form_urlencoded::byte_serialize(document.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    );
+    let mut command = chrome_command(temp_root, executable);
+    command.args([
+        "dump",
+        "--format",
+        "links",
+        "--wait-for",
+        ".ready",
+        "--wait-timeout-ms",
+        "5000",
+        &url,
+    ]);
+    let links = run_bounded_child(command, "delayed links")?;
+    require_success(&links, "delayed links")?;
+    let parsed: serde_json::Value = serde_json::from_slice(&links.stdout.bytes)?;
+    assert_eq!(
+        parsed,
+        serde_json::json!([{"label":"한글","origin":"https://example.com","url":"https://example.com/guide"}])
+    );
+    for (selector, error) in [
+        ("[", "valid nonempty CSS selector"),
+        ("#absent", "no visible element"),
+    ] {
+        let mut command = chrome_command(temp_root, executable);
+        command.args([
+            "--wait-for",
+            selector,
+            "--wait-timeout-ms",
+            "800",
+            "dump",
+            "--format",
+            "text",
+            DATA_HTML_FIXTURE,
+        ]);
+        let output = run_bounded_child(command, "selector rejection")?;
+        require_failure_with_stderr(&output, "selector rejection", error)?;
+        assert!(output.stdout.bytes.is_empty());
+    }
     assert_temp_root_empty(temp_root)?;
     Ok(())
 }

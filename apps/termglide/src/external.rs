@@ -27,6 +27,9 @@ use thiserror::Error;
 use url::Url;
 
 use crate::graphics::{self, GraphicsProtocol, PixelSize};
+mod document;
+pub use crate::links::Link as ExternalLink;
+pub use document::{PageMetadata, SelectorWait};
 
 /// Caller-selected policy inputs for one isolated external-engine launch.
 #[derive(Debug, Clone, Default)]
@@ -87,6 +90,8 @@ pub struct ExternalRenderedPage {
     pub ansi: Option<Vec<u8>>,
     pub outer_html: Option<String>,
     pub text: Option<String>,
+    pub page: Option<PageMetadata>,
+    pub links: Option<Vec<ExternalLink>>,
     pub accessibility: Option<CdpAccessibilityTree>,
 }
 
@@ -100,6 +105,7 @@ pub enum ExternalOutputKind {
     DumpCells,
     DumpDom,
     DumpText,
+    DumpLinks,
     DumpAccessibility,
     RenderOnce,
 }
@@ -114,6 +120,7 @@ impl fmt::Display for ExternalOutputKind {
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
             Self::DumpText => "visible text dump",
+            Self::DumpLinks => "web links",
             Self::DumpAccessibility => "accessibility tree dump",
             Self::RenderOnce => "one-shot render",
         })
@@ -135,6 +142,12 @@ pub enum ExternalError {
     InvalidTerminalGeometry,
     #[error("external Chrome render limits must be non-zero")]
     InvalidRenderLimits,
+    #[error("expected a valid nonempty CSS selector of at most 2048 bytes")]
+    InvalidSelector,
+    #[error("selector timeout must be between 1 and 120000 milliseconds")]
+    InvalidWaitTimeout,
+    #[error("no visible element matched the selector within {millis} ms")]
+    SelectorTimeout { millis: u128 },
     #[error("external Chrome screenshot did not produce a terminal cell surface")]
     MissingCellSurface,
     #[error("external Chrome screenshot did not produce ANSI output")]
@@ -205,6 +218,18 @@ pub async fn render_for_output(
     request: ExternalRenderRequest,
     output: ExternalOutputKind,
 ) -> Result<ExternalRenderedPage, ExternalError> {
+    render_when_ready(request, output, None).await
+}
+
+/// Optionally wait for a visible element after the page's initial load.
+pub async fn render_when_ready(
+    request: ExternalRenderRequest,
+    output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
+) -> Result<ExternalRenderedPage, ExternalError> {
+    if let Some(wait) = wait {
+        wait.validate()?;
+    }
     let options = launch_options_for(&request)?;
     let process = launch_process(options).await?;
     let endpoint = process.endpoint().websocket_url();
@@ -212,7 +237,7 @@ pub async fn render_for_output(
     let CdpRenderOutcome {
         operation,
         close_error,
-    } = render_via_cdp(&endpoint, &request, output).await;
+    } = render_via_cdp(&endpoint, &request, output, wait).await;
     let browser_shutdown = shutdown_process(process).await.err();
     finish_with_cleanup(operation, cleanup_error(close_error, browser_shutdown))
 }
@@ -317,6 +342,7 @@ async fn render_via_cdp(
     endpoint: &str,
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
 ) -> CdpRenderOutcome {
     let mut session = match CdpSession::connect(endpoint, CdpLimits::default()).await {
         Ok(session) => session,
@@ -328,7 +354,7 @@ async fn render_via_cdp(
         }
     };
 
-    let operation = render_connected_session(&mut session, request, output).await;
+    let operation = render_connected_session(&mut session, request, output, wait).await;
     let close_error = session.close().await.err();
     CdpRenderOutcome {
         operation,
@@ -359,6 +385,7 @@ async fn render_connected_session(
     session: &mut CdpSession,
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
 ) -> Result<ExternalRenderedPage, ExternalError> {
     session.set_auto_dismiss_dialogs(true);
     let browser = browser_metadata(session.browser_version().await?);
@@ -376,6 +403,9 @@ async fn render_connected_session(
             return Err(ExternalError::NavigationFailed { message });
         }
         page.wait_for_load().await?;
+        if let Some(wait) = wait {
+            wait.wait(&mut page).await?;
+        }
         page
     };
 
@@ -386,9 +416,17 @@ async fn render_connected_session(
         ansi: None,
         outer_html: None,
         text: None,
+        page: None,
+        links: None,
         accessibility: None,
     };
     match output {
+        ExternalOutputKind::Inspect => {
+            rendered.page = Some(document::inspect(&mut page).await?);
+        }
+        ExternalOutputKind::DumpLinks => {
+            rendered.links = Some(crate::links::Links::extract(&mut page).await?);
+        }
         ExternalOutputKind::DumpDom => {
             let root_node_id = page.dom_get_document().await?;
             let outer_html = page.dom_get_outer_html(root_node_id).await?;
@@ -423,8 +461,7 @@ async fn render_connected_session(
                 request.limits.max_bytes,
             )?);
         }
-        ExternalOutputKind::Inspect
-        | ExternalOutputKind::SnapshotCells
+        ExternalOutputKind::SnapshotCells
         | ExternalOutputKind::SnapshotAnsi
         | ExternalOutputKind::DumpCells
         | ExternalOutputKind::RenderOnce => {

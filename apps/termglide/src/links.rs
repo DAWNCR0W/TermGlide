@@ -39,10 +39,11 @@ pub(crate) enum LinkAction {
     Ignore,
 }
 
-struct Link {
-    url: Url,
-    origin: String,
-    label: String,
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Link {
+    pub url: Url,
+    pub origin: String,
+    pub label: String,
 }
 
 impl Link {
@@ -77,6 +78,11 @@ pub(crate) struct Links {
 
 impl Links {
     pub(crate) async fn load(target: &mut CdpTargetSession<'_>) -> Result<Option<Self>, CdpError> {
+        let all = Self::extract(target).await?;
+        Ok((!all.is_empty()).then(|| Self::new(all)))
+    }
+
+    pub(crate) async fn extract(target: &mut CdpTargetSession<'_>) -> Result<Vec<Link>, CdpError> {
         let evaluation = crate::isolated::evaluate(target, ANCHORS, true).await?;
         let entries = evaluation["value"]
             .as_array()
@@ -86,7 +92,7 @@ impl Links {
             .take(MAX_LINKS)
             .filter_map(|entry| Link::parse(entry[0].as_str()?, entry[1].as_str()?))
             .collect::<Vec<_>>();
-        Ok((!all.is_empty()).then(|| Self::new(all)))
+        Ok(all)
     }
 
     fn new(all: Vec<Link>) -> Self {
