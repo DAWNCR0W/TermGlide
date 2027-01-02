@@ -15,6 +15,10 @@ pub(super) enum Command {
     Close,
     Next,
     Previous,
+    Recent,
+    Duplicate,
+    MoveLeft,
+    MoveRight,
     Reopen,
     Unload,
     Address,
@@ -261,6 +265,15 @@ impl Palette {
             (Close, "Close tab", "Ctrl+W", "탭 닫기"),
             (Next, "Next tab", "Ctrl+N", "다음 탭"),
             (Previous, "Previous tab", "Ctrl+P", "이전 탭"),
+            (Recent, "Last viewed tab", "Alt+0", "recent 최근 탭 전환"),
+            (Duplicate, "Duplicate tab", "", "copy duplicate 탭 복제"),
+            (MoveLeft, "Move tab left", "Ctrl+Shift+PgUp", "왼쪽 탭 이동"),
+            (
+                MoveRight,
+                "Move tab right",
+                "Ctrl+Shift+PgDn",
+                "오른쪽 탭 이동",
+            ),
             (Reopen, "Reopen closed tab", "Alt+U", "닫은 탭 복원"),
             (
                 Unload,
@@ -287,7 +300,11 @@ impl Palette {
             (Help, "Show shortcuts", "F1", "도움말 단축키"),
             (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
         ] {
-            if (command != Reopen || can_reopen) && (command != Unload || titles.len() > 1) {
+            if (command != Reopen || can_reopen)
+                && (!matches!(command, Unload | Recent) || titles.len() > 1)
+                && (command != MoveLeft || active > 0)
+                && (command != MoveRight || active + 1 < titles.len())
+            {
                 items.push(Item::new(command, title.into(), hint.into(), keywords));
             }
         }

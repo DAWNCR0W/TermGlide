@@ -213,7 +213,7 @@ impl Hints {
             return Key::Ignore;
         }
         if modifiers.contains(Modifiers::ALT)
-            && matches!(code, KeyCode::Character('1'..='9' | 'u' | 'U'))
+            && matches!(code, KeyCode::Character('0'..='9' | 'u' | 'U'))
         {
             return Key::Pass;
         }
