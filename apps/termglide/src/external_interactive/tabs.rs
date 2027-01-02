@@ -355,6 +355,8 @@ impl State {
         cancel: &Cancellation,
         clock: &SystemClock,
     ) -> Result<Action, Error> {
+        let had_hints = self.hints.is_some();
+        self.cancel_hints(engine).await?;
         let pages = engine.cdp.page_targets().await?;
         let active_id = self.tabs.entries[self.tabs.active].id.clone();
         let opener = self.tabs.entries[self.tabs.active].opener.clone();
@@ -403,7 +405,11 @@ impl State {
         // A background page may close itself without changing the tab strip's
         // height. Discard the palette's old index mapping in that case too.
         let dismissed = self.tabs.palette.take().is_some();
-        if !dismissed && current == Some(index) && self.rows == self.tabs.rows(self.screen_rows) {
+        if !had_hints
+            && !dismissed
+            && current == Some(index)
+            && self.rows == self.tabs.rows(self.screen_rows)
+        {
             return Ok(Action::Controls);
         }
         self.select_tab(engine, index, current.is_some(), cancel, clock)
@@ -725,6 +731,7 @@ pub(super) async fn route(
             state.open_reader(engine).await;
             Action::Render
         }
+        Command::Hints => state.open_hints(engine).await?,
         Command::Links => {
             state.controls.address = None;
             controls::open_links(engine, state).await?

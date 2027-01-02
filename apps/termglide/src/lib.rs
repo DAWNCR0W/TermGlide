@@ -6,6 +6,7 @@ pub mod external_interactive;
 pub mod graphics;
 mod hybrid;
 pub mod interactive;
+mod isolated;
 mod links;
 mod reader;
 

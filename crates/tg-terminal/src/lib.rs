@@ -354,6 +354,11 @@ impl RgbaSurface {
     pub fn pixels(&self) -> &[Rgba] {
         &self.pixels
     }
+
+    /// Edit pixel values without permitting a change in surface dimensions.
+    pub fn pixels_mut(&mut self) -> &mut [Rgba] {
+        &mut self.pixels
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

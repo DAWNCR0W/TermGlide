@@ -112,7 +112,9 @@ impl ExternalInteractiveState {
         if let Some(bar) = &controls.address {
             return bar.draw(out, self.rows, self.columns);
         }
-        let text = if let Some(notice) = controls.notice {
+        let text = if let Some(hints) = &self.hints {
+            hints.status()
+        } else if let Some(notice) = controls.notice {
             format!(" {notice}   g URL   ? Help   Ctrl-C Quit ")
         } else {
             match &controls.view {
@@ -145,8 +147,8 @@ fn page_status(url: &Url, columns: u16) -> String {
         0..=24 => " g URL  r Read  ^C Quit",
         25..=39 => " g URL  r Read  ? Help  ^C Quit ",
         40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
-        75..=109 => " g URL  r Read  f Links  ^K Menu  ? Help  Ctrl-C Quit ",
-        _ => " g URL  r Read  f Links  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
+        75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
+        _ => " g URL  r Read  f Links  h Hints  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
@@ -176,6 +178,7 @@ pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::
         "r / F2            Read page text",
         "/  n  N           Find, next, previous in reader",
         "f / F3            Filter and open links",
+        "h / F6            Label visible controls",
         "[ / Alt+Left      Back",
         "] / Alt+Right     Forward",
         "+ / -             Zoom in / out",
@@ -282,14 +285,27 @@ pub(super) async fn handle_input(
             state.controls.consumed = None;
             return Ok(Action::Ignore);
         }
-        return Ok(if state.controls.address.is_none() && state.shows_page() {
-            Action::Forward
-        } else {
-            Action::Ignore
-        });
+        return Ok(
+            if state.controls.address.is_none() && state.shows_page() && state.hints.is_none() {
+                Action::Forward
+            } else {
+                Action::Ignore
+            },
+        );
     }
     let was_page = state.shows_page();
-    let action = if let Some(action) =
+    let had_hints = state.hints.is_some();
+    let hint_action = if had_hints {
+        let engine = running
+            .as_mut()
+            .ok_or(ExternalInteractiveError::StateUnavailable)?;
+        state.hint_input(engine, input, cancellation, clock).await?
+    } else {
+        None
+    };
+    let action = if let Some(action) = hint_action {
+        action
+    } else if let Some(action) =
         super::tabs::route(running, state, input, cancellation, clock).await?
     {
         action
@@ -298,6 +314,14 @@ pub(super) async fn handle_input(
         Action::Ignore
     } else {
         route_input(running, state, input, cancellation, clock).await?
+    };
+    let action = if had_hints
+        && state.hints.is_none()
+        && matches!(action, Action::Ignore | Action::Controls)
+    {
+        Action::Render
+    } else {
+        action
     };
     if let InputEvent::Key { code, .. } = input {
         state.controls.consumed = (!matches!(action, Action::Forward)).then(|| code.clone());
@@ -446,7 +470,7 @@ async fn route_input(
     );
     let shortcut = matches!(
         code,
-        KeyCode::Character('g' | 'r' | 'f' | 'l' | '+' | '-' | '?' | '[' | ']')
+        KeyCode::Character('g' | 'r' | 'f' | 'h' | 'l' | '+' | '-' | '?' | '[' | ']')
     );
     if plain && on_page && shortcut {
         let mut target = engine.cdp.session(engine.target_session_id.clone())?;
@@ -457,6 +481,9 @@ async fn route_input(
 
     state.controls.notice = None;
     match code {
+        KeyCode::Function(6) | KeyCode::Character('h') if plain && on_page => {
+            state.open_hints(engine).await
+        }
         KeyCode::Character('g') if plain => {
             state.controls.address = Some(Location::default());
             Ok(Action::Controls)

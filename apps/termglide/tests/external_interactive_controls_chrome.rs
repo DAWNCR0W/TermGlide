@@ -223,3 +223,68 @@ async fn page_dialogs_dismiss_without_confirming_or_echoing_messages() -> TestRe
     assert!(!ansi.contains("DIALOG_ONLY"));
     Ok(())
 }
+
+#[tokio::test]
+async fn keyboard_hints_click_the_real_visible_node_and_keep_local_keys_out_of_the_page()
+-> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <button hidden>Hidden</button>
+        <button disabled>Disabled</button>
+        <button style="opacity:0">Transparent</button>
+        <button onclick="record(event)">Choose</button>
+        <p id="result">Waiting</p>
+        <script>
+          let keys = '';
+          document.addEventListener('keydown', event => keys += event.key);
+          document.addEventListener('keyup', event => keys += event.key);
+          function record(e) {
+            document.getElementById('result').textContent = 'Clicked trusted=' + e.isTrusted + ' keys=[' + keys + ']';
+          }
+          // Do not use this site's replacement DOM helpers to resolve input.
+          document.elementFromPoint = () => null;
+        </script>"#;
+    let mut events = Vec::new();
+    events.extend(key(KeyCode::Character('h'), Modifiers::empty()));
+    events.push(input(InputEvent::Paste("a".into())));
+    events.extend(key(KeyCode::Tab, Modifiers::empty()));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Hints  1"));
+    assert!(ansi.contains("Hints  A"));
+    assert!(ansi.contains("Clicked trusted=true keys=[]"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_outline_and_keyboard_search_respect_hidden_headings() -> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <h1>Start</h1><h2 hidden>Hidden</h2><p>안녕하세요</p>
+        <h2>도시 안내</h2><p>Search ÖL twice ÖL</p>"#;
+    let mut events = Vec::new();
+    for code in [
+        KeyCode::Function(2),
+        KeyCode::Character('o'),
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Character('/'),
+    ] {
+        events.extend(key(code, Modifiers::empty()));
+    }
+    events.push(input(InputEvent::Paste("öl".into())));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Character('n'), Modifiers::empty()));
+    events.extend(key(KeyCode::Character('r'), Modifiers::CONTROL));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Outline 2/2"));
+    assert!(ansi.contains("도시 안내"));
+    assert!(ansi.contains("twice \x1b[7mÖL\x1b[0m"));
+    assert!(ansi.matches("Match 2/2").count() >= 2);
+    Ok(())
+}
