@@ -30,6 +30,7 @@ use tokio::time::Instant;
 
 mod controls;
 mod live;
+mod location;
 mod start;
 mod tab_ui;
 mod tabs;

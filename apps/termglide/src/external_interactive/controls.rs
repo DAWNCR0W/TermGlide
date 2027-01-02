@@ -9,11 +9,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use url::Url;
 
+use super::location::Location;
 use super::{
     ExternalInteractiveError, ExternalInteractiveState, InteractiveOptions, RunningExternalEngine,
     ZoomDirection, apply_zoom,
 };
-use crate::address_bar::{AddressBar, Edit};
+use crate::address_bar::Edit;
 use crate::external::visible_text;
 use crate::links::{LinkAction, Links};
 use crate::reader::Reader;
@@ -27,7 +28,7 @@ pub(super) enum View {
 
 pub(super) struct Controls {
     pub(super) view: View,
-    pub(super) address: Option<AddressBar>,
+    pub(super) address: Option<Location>,
     pub(super) notice: Option<&'static str>,
     pub(super) search_template: String,
     pub(super) consumed: Option<KeyCode>,
@@ -46,7 +47,7 @@ impl Controls {
     pub(super) fn new(options: InteractiveOptions, home: bool) -> Self {
         Self {
             view: if home { View::Help } else { View::Page },
-            address: home.then(AddressBar::default),
+            address: home.then(Location::default),
             notice: None,
             search_template: options.search_template,
             consumed: None,
@@ -226,7 +227,7 @@ async fn settle_navigation(
 async fn submit(
     engine: &mut RunningExternalEngine,
     state: &mut ExternalInteractiveState,
-    bar: AddressBar,
+    bar: Location,
 ) -> Result<Action, ExternalInteractiveError> {
     if bar.text().trim().is_empty() {
         return Ok(Action::Controls);
@@ -333,6 +334,17 @@ async fn route_input(
             }
             return Ok(Action::Ignore);
         }
+        if let InputEvent::Key {
+            code: code @ (KeyCode::Up | KeyCode::Down),
+            modifiers,
+            ..
+        } = input
+            && modifiers.is_empty()
+        {
+            let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+            bar.recall(&mut target, *code == KeyCode::Up).await?;
+            return Ok(Action::Controls);
+        }
         return match bar.edit(input) {
             Edit::Submit => {
                 let bar = state.controls.address.take().unwrap_or_default();
@@ -429,11 +441,11 @@ async fn route_input(
     state.controls.notice = None;
     match code {
         KeyCode::Character('g') if plain => {
-            state.controls.address = Some(AddressBar::default());
+            state.controls.address = Some(Location::default());
             Ok(Action::Controls)
         }
         KeyCode::Character('l' | 'L') if ctrl => {
-            state.controls.address = Some(AddressBar::default());
+            state.controls.address = Some(Location::current(&state.target));
             Ok(Action::Controls)
         }
         KeyCode::Escape if !on_page => {

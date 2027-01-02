@@ -5,11 +5,12 @@ use tg_browser::ShellInputEvent;
 use tg_core::{Cancellation, SystemClock};
 use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, TerminalTransactionControl};
 
+use super::location::Location;
 use super::{
     ExternalInteractiveError as Error, ExternalInteractiveExitReason as Exit,
     ExternalInteractiveState as State, InteractiveError, InteractiveEvent, View, controls, publish,
 };
-use crate::address_bar::{AddressBar, Edit};
+use crate::address_bar::Edit;
 
 pub(super) enum Start {
     Navigate,
@@ -78,7 +79,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         modifiers,
                         ..
                     } if modifiers.contains(Modifiers::CONTROL) => {
-                        state.controls.address = Some(AddressBar::default());
+                        state.controls.address = Some(Location::default());
                         continue;
                     }
                     InputEvent::Key {
@@ -107,7 +108,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                     ) {
                         continue;
                     }
-                    state.controls.address = Some(AddressBar::default());
+                    state.controls.address = Some(Location::default());
                     if matches!(
                         input,
                         InputEvent::Key {
