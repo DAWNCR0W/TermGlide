@@ -305,14 +305,29 @@ impl TextLayer {
             let row = ((y + bottom) / 2.0).floor() as usize;
             // CJK glyphs and proportional fonts can need a few extra cells.
             // Expand around the measured center, never into an occupied run.
-            let tolerance = ((right - x) * 0.15).clamp(2.0, 8.0);
-            if length as f64 > right - x + tolerance || row >= usize::from(surface.rows()) {
+            let span = right - x;
+            let extra = length as f64 - span;
+            if extra > (span * 0.5).clamp(2.0, 16.0) || row >= usize::from(surface.rows()) {
                 continue;
             }
             let start =
                 (((x + right - length as f64) / 2.0).round() as usize).min(columns - length);
-            let first = (x.floor() as usize).min(start);
-            let last = (right.ceil() as usize).max(start + length).min(columns);
+            // Small proportional fonts can pack full-width syllables more
+            // tightly than the terminal. Borrow additional cells only when
+            // the existing raster shows uninterrupted background there.
+            if extra > (span * 0.15).clamp(2.0, 8.0)
+                && (start..x.floor() as usize)
+                    .chain(right.ceil() as usize..start + length)
+                    .any(|column| {
+                        let c = &surface.cells()[row * columns + column];
+                        c.grapheme != " " || (c.background != bg && c.background != Color::Default)
+                    })
+            {
+                continue;
+            }
+            // Clear only the original text rectangle on neighboring rows.
+            let first = x.floor() as usize;
+            let last = (right.ceil() as usize).min(columns);
             let top = y.floor() as usize;
             let end = (bottom.ceil() as usize).min(usize::from(surface.rows()));
             if occupied[row * columns + start..row * columns + start + length]
@@ -588,6 +603,29 @@ mod tests {
             "hidden", "Tilted", "Obscured", "Masked", "Private", "Secret", "Draft", "Behind",
         ] {
             assert!(!text.contains(forbidden), "{forbidden}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_full_width_text_only_borrows_empty_cells() -> Result<(), SurfaceError> {
+        let text = "가나다라마바사아자차";
+        let layer = TextLayer {
+            width: 168,
+            height: 15,
+            runs: vec![run(text, 28.0, 112.0)],
+        };
+        let mut clear = Surface::new(24, 1, 24)?;
+        layer.overlay(&mut clear)?;
+        assert_eq!(clear.get(2, 0).map(|c| c.grapheme.as_str()), Some("가"));
+        assert_eq!(clear.get(20, 0).map(|c| c.grapheme.as_str()), Some("차"));
+        clear.validate()?;
+        for side in [2, 21] {
+            let mut blocked = Surface::new(24, 1, 24)?;
+            blocked.put_cell(side, 0, Cell::new("▙")?)?;
+            let original = blocked.clone();
+            layer.overlay(&mut blocked)?;
+            assert_eq!(blocked, original);
         }
         Ok(())
     }
