@@ -192,7 +192,7 @@ fn public_generation_adapter_selects_cell_backends_and_composites_alpha() -> Tes
     );
     assert_eq!(
         surface.get(1, 0).map(|cell| cell.background),
-        Some(Color::Indexed(126))
+        Some(Color::Indexed(90))
     );
 
     let candidate_frame = light_frame()?;

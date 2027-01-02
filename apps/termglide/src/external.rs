@@ -644,6 +644,15 @@ fn bounded_text(
     Ok(safe)
 }
 
+/// Tiny native Chrome windows can stall screenshots for seconds after a
+/// compositor pause. Set the actual page size separately via CDP before
+/// navigation, preserving the requested CSS viewport and device scale.
+pub(crate) fn browser_window(
+    viewport: ExternalEngineViewport,
+) -> Result<ExternalEngineViewport, ExternalEngineError> {
+    ExternalEngineViewport::new(viewport.width().max(320), viewport.height().max(240))
+}
+
 fn launch_options(
     request: &ExternalRenderRequest,
 ) -> Result<ExternalEngineLaunchOptions, ExternalError> {
@@ -655,10 +664,8 @@ fn launch_options(
 
     let mut options = ExternalEngineLaunchOptions::new(Url::parse("about:blank")?);
     options.executable_override = request.policies.executable_override.clone();
-    options.viewport = Some(ExternalEngineViewport::new(
-        request.viewport.width,
-        request.viewport.height,
-    )?);
+    let viewport = ExternalEngineViewport::new(request.viewport.width, request.viewport.height)?;
+    options.viewport = Some(browser_window(viewport)?);
     options.user_agent = request.policies.user_agent.clone();
     options.proxy = external_proxy(&request.policies)?;
     options.javascript = if request.policies.disable_javascript {
@@ -942,6 +949,18 @@ mod tests {
     use tg_terminal::Backend;
 
     use super::{ExternalError, bounded_text, cell_projection_backend};
+
+    #[test]
+    fn browser_window_has_a_floor_without_changing_the_page_viewport() -> Result<(), ExternalError>
+    {
+        let page = tg_browser::ExternalEngineViewport::new(230, 140)?;
+        let window = super::browser_window(page)?;
+        assert_eq!((window.width(), window.height()), (320, 240));
+        assert_eq!((page.width(), page.height()), (230, 140));
+        let wide = tg_browser::ExternalEngineViewport::new(1280, 720)?;
+        assert_eq!(super::browser_window(wide)?, wide);
+        Ok(())
+    }
 
     #[test]
     fn visible_text_preserves_line_breaks_without_terminal_controls() -> Result<(), ExternalError> {

@@ -1174,6 +1174,17 @@ fn encode_color(output: &mut Vec<u8>, color: Color, foreground: bool) {
     let prefix = if foreground { b"38" } else { b"48" };
     match color {
         Color::Default => output.extend_from_slice(if foreground { b"39" } else { b"49" }),
+        // The first sixteen palette entries have short SGR codes that also
+        // work on terminals without the extended indexed-color syntax.
+        Color::Indexed(index @ 0..=15) => {
+            let base = match (foreground, index < 8) {
+                (true, true) => 30,
+                (false, true) => 40,
+                (true, false) => 90,
+                (false, false) => 100,
+            };
+            push_decimal(output, base + u32::from(index % 8));
+        }
         Color::Indexed(index) => {
             output.extend_from_slice(prefix);
             output.extend_from_slice(b";5;");
@@ -2295,6 +2306,22 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_color_entries_use_basic_and_bright_sgr_codes() {
+        for index in 0..=15 {
+            let mut bytes = b"\x1b[".to_vec();
+            super::encode_color(&mut bytes, Color::Indexed(index), true);
+            super::encode_color(&mut bytes, Color::Indexed(index), false);
+            let foreground = if index < 8 {
+                30 + index
+            } else {
+                90 + index - 8
+            };
+            let background = foreground + 10;
+            assert_eq!(bytes, format!("\x1b[{foreground};{background}").as_bytes());
+        }
+    }
+
+    #[test]
     fn diff_positions_after_gaps_and_wraps_but_not_between_adjacent_styles()
     -> Result<(), Box<dyn Error>> {
         let previous = Surface::new(5, 2, 10)?;
@@ -2309,7 +2336,7 @@ mod tests {
         next.put_cell(0, 1, narrow)?;
 
         let operations = diff(&previous, &next)?;
-        let expected = "\x1b[1;1H\x1b[0;39;48;5;1m한\x1b[48;5;2mx\x1b[1;5Hx\x1b[2;1Hx\x1b[0m";
+        let expected = "\x1b[1;1H\x1b[0;39;41m한\x1b[42mx\x1b[1;5Hx\x1b[2;1Hx\x1b[0m";
         assert_eq!(
             encode_operations_bounded(&operations, expected.len())?,
             expected.as_bytes()
@@ -2344,7 +2371,7 @@ mod tests {
         ];
         assert_eq!(
             encode_operations(&operations)?,
-            b"\x1b[0;1;38;2;1;2;3;48;5;4m\x1b[39m\x1b[49m\x1b[0;39;49m\x1b[0m"
+            b"\x1b[0;1;38;2;1;2;3;44m\x1b[39m\x1b[49m\x1b[0;39;49m\x1b[0m"
         );
         Ok(())
     }

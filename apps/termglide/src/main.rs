@@ -633,7 +633,11 @@ fn runtime_options(cli: &Cli) -> Result<RuntimeOptions, AppError> {
             &environment,
             cli.viewport.is_some(),
         );
-    let backend = select_renderer(requested.into(), &capabilities, &environment);
+    let backend = if hybrid {
+        Backend::Quadrant
+    } else {
+        select_renderer(requested.into(), &capabilities, &environment)
+    };
     let (columns, rows) = crossterm::terminal::size().unwrap_or((120, 40));
     let scale = cli.scale.unwrap_or(1.0);
     if !scale.is_finite() || scale <= 0.0 {
@@ -732,13 +736,9 @@ fn select_hybrid(
     environment: &HashMap<String, String>,
     custom_viewport: bool,
 ) -> bool {
-    if capabilities.dumb
-        || !matches!(
-            capabilities.color,
-            ColorLevel::Ansi256 | ColorLevel::TrueColor
-        )
-        || environment.contains_key("NO_COLOR")
-    {
+    // Glyphs are independent of the color depth. The terminal encoder
+    // reduces the entire composed frame, including text, to the chosen palette.
+    if !capabilities.supports_backend(Backend::Quadrant) {
         return false;
     }
     match renderer {
@@ -1242,7 +1242,7 @@ mod tests {
     use tg_browser::ExternalEngineError;
     use tg_core::ErrorKind;
     use tg_network::CdpError;
-    use tg_terminal::{Backend, TerminalCapabilities};
+    use tg_terminal::{Backend, ColorLevel, TerminalCapabilities};
 
     use super::{
         AppError, ByteSize, Cli, Command, ViewportArgument, external_chrome_doctor_report,
@@ -1349,8 +1349,24 @@ mod tests {
         assert!(!select_hybrid(RendererChoice::Quadrant, &caps, &env, false));
         env.insert("TMUX".to_owned(), "1".to_owned());
         assert!(!select_hybrid(RendererChoice::Auto, &caps, &env, false));
+        assert!(select_hybrid(RendererChoice::Hybrid, &caps, &env, false));
+    }
+
+    #[test]
+    fn hybrid_keeps_glyphs_on_low_color_terminals() {
+        use super::{RendererChoice, select_hybrid};
+        let mut env = HashMap::from([("TERM".to_owned(), "xterm".to_owned())]);
+        let caps = TerminalCapabilities::from_environment(&env);
+        assert_eq!(caps.color, ColorLevel::Ansi16);
+        assert!(select_hybrid(RendererChoice::Auto, &caps, &env, false));
         env.insert("NO_COLOR".to_owned(), String::new());
-        assert!(!select_hybrid(RendererChoice::Hybrid, &caps, &env, false));
+        let mono = TerminalCapabilities::from_environment(&env);
+        assert_eq!(mono.color, ColorLevel::Monochrome);
+        assert!(select_hybrid(RendererChoice::Hybrid, &mono, &env, false));
+        assert!(select_hybrid(RendererChoice::Auto, &mono, &env, false));
+        env.insert("TERM".to_owned(), "dumb".to_owned());
+        let dumb = TerminalCapabilities::from_environment(&env);
+        assert!(!select_hybrid(RendererChoice::Hybrid, &dumb, &env, false));
     }
 
     #[test]
