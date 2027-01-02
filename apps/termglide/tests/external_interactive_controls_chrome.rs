@@ -260,10 +260,39 @@ async fn keyboard_hints_click_the_real_visible_node_and_keep_local_keys_out_of_t
 }
 
 #[tokio::test]
+async fn overlapping_hint_keys_do_not_release_into_the_activated_control() -> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <style>button {width:90px;height:45px}</style>
+        <p id="log">Waiting</p>
+        <script>
+        const output = document.getElementById("log");
+        for(let i=0;i<18;i++){
+            const button = document.createElement("button");
+            button.textContent = String(i+1);
+            button.onclick = () => output.textContent = "Choice " + (i+1);
+            document.body.appendChild(button);
+        }
+        document.onkeyup = event => output.textContent += " leaked " + event.key;
+        </script>"#;
+    let mut events = Vec::from(key(KeyCode::Character('h'), Modifiers::empty()));
+    let [down_s, up_s] = key(KeyCode::Character('s'), Modifiers::empty());
+    let [down_a, up_a] = key(KeyCode::Character('a'), Modifiers::empty());
+    events.extend([down_s, down_a, up_s, up_a]);
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Choice 17"));
+    assert!(!ansi.contains("leaked"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn reader_outline_and_keyboard_search_respect_hidden_headings() -> TestResult {
     let document = r#"<!doctype html><meta charset=utf-8>
         <h1>Start</h1><h2 hidden>Hidden</h2><p>안녕하세요</p>
-        <h2>도시 안내</h2><p>Search ÖL twice ÖL</p>"#;
+        <h2>도시<br>안내</h2><p>Search ÖL twice ÖL</p>"#;
     let mut events = Vec::new();
     for code in [
         KeyCode::Function(2),

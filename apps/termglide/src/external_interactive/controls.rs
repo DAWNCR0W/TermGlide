@@ -31,7 +31,29 @@ pub(super) struct Controls {
     pub(super) address: Option<Location>,
     pub(super) notice: Option<&'static str>,
     pub(super) search_template: String,
-    pub(super) consumed: Option<KeyCode>,
+}
+
+// A second shortcut can be pressed before the first release, even across a
+// tab switch. Terminals that emit only presses must not grow this indefinitely.
+#[derive(Default)]
+pub(super) struct LocalKeys(Vec<KeyCode>);
+
+impl LocalKeys {
+    pub(super) fn consume(&mut self, code: &KeyCode) {
+        self.remove(code);
+        if self.0.len() == 64 {
+            self.0.remove(0);
+        }
+        self.0.push(code.clone());
+    }
+
+    fn remove(&mut self, code: &KeyCode) -> bool {
+        if let Some(index) = self.0.iter().position(|entry| entry == code) {
+            self.0.remove(index);
+            return true;
+        }
+        false
+    }
 }
 
 impl Controls {
@@ -50,7 +72,6 @@ impl Controls {
             address: home.then(Location::default),
             notice: None,
             search_template: options.search_template,
-            consumed: None,
         }
     }
 }
@@ -281,8 +302,7 @@ pub(super) async fn handle_input(
         ..
     } = input
     {
-        if state.controls.consumed.as_ref() == Some(code) {
-            state.controls.consumed = None;
+        if state.local_keys.remove(code) {
             return Ok(Action::Ignore);
         }
         return Ok(
@@ -324,7 +344,11 @@ pub(super) async fn handle_input(
         action
     };
     if let InputEvent::Key { code, .. } = input {
-        state.controls.consumed = (!matches!(action, Action::Forward)).then(|| code.clone());
+        if matches!(action, Action::Forward) {
+            state.local_keys.remove(code);
+        } else {
+            state.local_keys.consume(code);
+        }
     }
     if !was_page && state.shows_page() {
         state.invalidate_image();
@@ -606,6 +630,24 @@ pub(super) async fn reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_keys_keep_overlapping_releases_and_press_only_terminals_bounded() {
+        let mut local = LocalKeys::default();
+        let first = KeyCode::Character('a');
+        let second = KeyCode::Character('s');
+        local.consume(&first);
+        local.consume(&second);
+        local.consume(&second);
+        assert!(local.remove(&first));
+        assert!(local.remove(&second));
+        assert!(!local.remove(&second));
+        for n in 0..1000 {
+            local.consume(&KeyCode::Functional(n));
+        }
+        assert!(local.0.len() <= 64);
+        assert!(local.remove(&KeyCode::Functional(999)));
+    }
 
     #[test]
     fn address_entry_shares_cli_resolution_and_rejects_credentials() {

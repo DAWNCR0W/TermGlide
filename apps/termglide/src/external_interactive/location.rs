@@ -106,8 +106,10 @@ impl Location {
         if matches!(input, InputEvent::Paste(text) if text.chars().any(directional_control)) {
             return Edit::None;
         }
+        // Moving the cursor or collapsing a selection must not lose the draft.
+        let original = self.recall.as_ref().map(|_| self.text().to_owned());
         let action = self.field.edit(input);
-        if action == Edit::Redraw {
+        if original.is_some_and(|text| text != self.text()) {
             self.recall = None;
         }
         action
@@ -121,7 +123,7 @@ impl Location {
         if self.recall.is_none() && older {
             let history = match page.send("Page.getNavigationHistory", json!({})).await {
                 Ok(reply) => reply.result,
-                Err(CdpError::Protocol(_)) => return Ok(()),
+                Err(CdpError::Protocol(_) | CdpError::Timeout) => return Ok(()),
                 Err(error) => return Err(error),
             };
             self.recall = Some(Recall {
@@ -190,6 +192,14 @@ mod tests {
         bar.step(true);
         bar.step(true);
         assert_eq!(bar.text(), "https://a.test/");
+        bar.edit(&InputEvent::Key {
+            code: KeyCode::Right,
+            modifiers: Modifiers::empty(),
+            kind: KeyEventKind::Press,
+            shifted_key: None,
+            base_layout_key: None,
+            text: None,
+        });
         bar.step(false);
         assert_eq!(bar.text(), "내 주소");
         bar.step(true);

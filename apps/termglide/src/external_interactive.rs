@@ -522,6 +522,7 @@ struct ExternalInteractiveState {
     input: ExternalInputAdapter,
     frame: ExternalInteractiveFrameAdapter,
     controls: Controls,
+    local_keys: controls::LocalKeys,
     tabs: tabs::Tabs,
     screen_rows: u16,
     default_density: Option<LayoutDensity>,
@@ -677,6 +678,7 @@ impl ExternalInteractiveState {
             input,
             frame,
             controls: Controls::new(options, home),
+            local_keys: controls::LocalKeys::default(),
         };
         if !state.custom_viewport
             && (state.hybrid || state.native.is_some() || rows != request.terminal_rows)

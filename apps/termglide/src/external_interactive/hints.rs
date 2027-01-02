@@ -398,6 +398,33 @@ mod tests {
     }
 
     #[test]
+    fn every_label_is_distinct_in_minimum_sized_cells() -> Result<(), SurfaceError> {
+        for (cell_width, cell_height) in [(2_u32, 4_u32), (8, 4), (8, 16)] {
+            let mut seen = HashSet::new();
+            for &first in LETTERS {
+                for &second in LETTERS {
+                    let mark = Mark {
+                        index: 0,
+                        x: 0,
+                        y: 0,
+                        code: format!("{}{}", first as char, second as char),
+                    };
+                    let width = cell_width * 4;
+                    let mut image = RgbaSurface::new(
+                        width,
+                        cell_height,
+                        vec![Rgba::TRANSPARENT; (width * cell_height) as usize],
+                    )?;
+                    session(vec![mark]).pixels(&mut image, 4, 1);
+                    let signature: Vec<_> = image.pixels().iter().map(|p| p.red).collect();
+                    assert!(seen.insert(signature));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn labels_have_unique_fixed_width_codes_and_never_overlap() {
         let data: Vec<_> = (0..300)
             .map(|i| {

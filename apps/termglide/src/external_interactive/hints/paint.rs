@@ -84,28 +84,62 @@ impl Hints {
             let y = usize::from(mark.y) * height / usize::from(rows);
             let right = (usize::from(mark.x) + mark.code.len() + 2) * width / usize::from(columns);
             let bottom = (usize::from(mark.y) + 1) * height / usize::from(rows);
-            let length = 6 * mark.code.len() - 1;
-            let scale = ((right - x).saturating_sub(2) / length)
-                .min((bottom - y).saturating_sub(2) / 7)
+            let compact = bottom - y < 9 || right - x < 6 * mark.code.len() + 1;
+            let (stride, lines, border) = if compact { (4, 4, 0) } else { (6, 7, 2) };
+            let length = stride * mark.code.len() - 1;
+            let scale = ((right - x).saturating_sub(border) / length)
+                .min((bottom - y).saturating_sub(border) / lines)
                 .max(1);
             let inset = (right - x).saturating_sub(length * scale) / 2;
-            let pad = (bottom - y).saturating_sub(7 * scale) / 2;
+            let pad = (bottom - y).saturating_sub(lines * scale) / 2;
             for py in y..bottom {
                 for px in x..right {
                     let row = (py - y).checked_sub(pad).map(|r| r / scale);
                     let col = (px - x).checked_sub(inset).map(|c| c / scale);
                     let ink = match (col, row) {
-                        (Some(c), Some(r)) if r < 7 && c < length && c % 6 < 5 => {
-                            let letter = mark.code.as_bytes()[c / 6];
-                            glyph(letter)[r] & (16 >> (c % 6)) != 0
+                        (Some(c), Some(r))
+                            if r < lines && c < length && c % stride < stride - 1 =>
+                        {
+                            let letter = mark.code.as_bytes()[c / stride];
+                            let bits = if compact {
+                                small_glyph(letter)[r]
+                            } else {
+                                glyph(letter)[r]
+                            };
+                            bits & (1 << (stride - 2 - c % stride)) != 0
                         }
                         _ => false,
                     };
-                    let edge = px == x || px + 1 == right || py == y || py + 1 == bottom;
+                    let edge =
+                        !compact && (px == x || px + 1 == right || py == y || py + 1 == bottom);
                     pixels[py * width + px] = if ink || edge { INK } else { fill };
                 }
             }
         }
+    }
+}
+
+// Three by four is the smallest alphabet that fits two labels at the
+// minimum supported cell geometry (2 x 4) with a gap between letters.
+fn small_glyph(key: u8) -> [u8; 4] {
+    match key {
+        b'A' => [2, 5, 7, 5],
+        b'S' => [3, 4, 2, 6],
+        b'D' => [6, 5, 5, 6],
+        b'F' => [7, 4, 6, 4],
+        b'J' => [1, 1, 5, 2],
+        b'K' => [5, 6, 6, 5],
+        b'L' => [4, 4, 4, 7],
+        b'G' => [3, 4, 5, 3],
+        b'V' => [5, 5, 5, 2],
+        b'Q' => [2, 5, 7, 3],
+        b'W' => [5, 5, 7, 5],
+        b'E' => [7, 6, 4, 7],
+        b'R' => [6, 5, 6, 5],
+        b'T' => [7, 2, 2, 2],
+        b'Y' => [5, 5, 2, 2],
+        b'I' => [7, 2, 2, 7],
+        _ => [0; 4],
     }
 }
 

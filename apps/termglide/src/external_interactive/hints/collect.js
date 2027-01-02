@@ -15,10 +15,19 @@
         !el.closest('[inert],[aria-hidden=true]') &&
         el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}) &&
         getComputedStyle(el).pointerEvents !== 'none';
-    // Never read form values. A label is only used to detect a replacement
-    // action on the same DOM node, not to build the terminal shortcut.
-    const label = el => (el.getAttribute('aria-label') || el.title ||
-        (el.matches('button,summary,a') ? el.innerText : '') || '').slice(0, 256);
+    // Accessible names can stay constant while a visible caption changes.
+    // Keep both local to this isolated context. Never inspect typed values.
+    const label = el => {
+        const buttonInput = el instanceof HTMLInputElement &&
+            ['button', 'submit', 'reset'].includes(el.type);
+        const editable = 'input,textarea,select,[contenteditable],[role=textbox]';
+        const caption = buttonInput ? el.value :
+            el.isContentEditable || el.matches(editable) || el.querySelector(editable)
+                ? '' : el.innerText || '';
+        const fields = [el.getAttribute('role'), el.getAttribute('type'),
+            el.getAttribute('aria-label'), el.title, caption];
+        return fields.some(field => field && field.length > 1024) ? null : JSON.stringify(fields);
+    };
     const href = el => el instanceof HTMLAnchorElement ? el.href : '';
     const webLink = el => el instanceof HTMLAnchorElement && el.href.length <= 8192 &&
         ['http:', 'https:'].includes(el.protocol) && !el.username && !el.password;
@@ -41,8 +50,9 @@
             const x = [0.5,0.2,0.8].map(f => Math.floor(left+(right-left)*f))
                 .find(px => hit(el,px,y));
             if (x === undefined) continue;
-            if (href(el).length > 8192) break;
-            hits.push({el, x, y, left, right, box:j, rect, label:label(el), href:href(el)});
+            const fingerprint = label(el);
+            if (fingerprint === null || href(el).length > 8192) break;
+            hits.push({el, x, y, left, right, box:j, rect, label:fingerprint, href:href(el)});
             break;
         }
     }

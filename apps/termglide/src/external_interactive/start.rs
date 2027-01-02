@@ -135,7 +135,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         state.target = url;
                         state.controls.address = None;
                         state.controls.view = View::Page;
-                        state.controls.consumed = Some(KeyCode::Enter);
+                        state.local_keys.consume(&KeyCode::Enter);
                         return Ok(Start::Navigate);
                     }
                     Edit::Cancel => state.controls.address = None,

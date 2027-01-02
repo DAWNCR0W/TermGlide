@@ -298,7 +298,7 @@ impl State {
             .await
         {
             Ok(reply) => reply,
-            Err(CdpError::Protocol(_)) => return Ok(()),
+            Err(CdpError::Protocol(_) | CdpError::Timeout) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let info = &reply.result["targetInfo"];
@@ -366,6 +366,9 @@ impl State {
                 .is_none_or(|id| pages.iter().any(|p| p.target_id == *id))
         });
         let current = active_id.and_then(|id| self.tabs.id_index(&id));
+        // An earlier tab may have disappeared. Restore the active identity
+        // before assigning titles and URLs to the remaining tab indices.
+        self.tabs.active = current.unwrap_or(0);
         let mut added = None;
         for page in pages {
             if let Some(index) = self.tabs.id_index(&page.target_id) {
@@ -398,7 +401,6 @@ impl State {
         if self.tabs.entries.is_empty() {
             return Ok(Action::Quit);
         }
-        self.tabs.active = current.unwrap_or(0);
         let index = added
             .or(current)
             .unwrap_or_else(|| self.tabs.after_close(old_index, opener.as_deref()));
@@ -435,7 +437,6 @@ impl State {
             tab.url = self.target.clone();
             tab.zoom = self.layout_density;
             let next = self.controls.fresh(false);
-            self.controls.consumed = None;
             tab.saved = Some(std::mem::replace(&mut self.controls, next));
         }
         let tab = &mut self.tabs.entries[index];
@@ -626,7 +627,12 @@ pub(super) async fn route(
             None
         } else {
             if let Some(engine) = running.as_mut() {
-                for page in engine.cdp.page_targets().await? {
+                let pages = match engine.cdp.page_targets().await {
+                    Ok(pages) => pages,
+                    Err(CdpError::Timeout | CdpError::Protocol(_)) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                for page in pages {
                     if let Some(index) = state.tabs.id_index(&page.target_id) {
                         state.update_tab(index, &page.title, &page.url);
                     }
