@@ -52,7 +52,10 @@ available for Chrome versions that reject streaming and for injected event strea
 Identical small PNG payloads skip decoding. Larger images use cell or pixel comparisons.
 The foreground renderer keeps only the newest unpainted frame. If the stream pauses
 after a burst, a deadline presents that frame. New input can bypass the deadline.
-No pacing timer is armed on an idle stream.
+A delayed frame or a slow terminal write can leave the stream behind the browser.
+After the stream goes quiet, TermGlide checks the current image once, respecting
+the frame budget. Identical frames do not rearm the check. An idle page has no
+periodic screenshot timer.
 
 The initial graphical view waits for DOM readiness for up to 350 ms after the
 navigation response. It can show text while images are still loading. The terminal

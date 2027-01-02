@@ -34,6 +34,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Recover the final animation frame after a slow terminal or a suspended client
+  falls behind Chrome's live image stream.
 - Verify temporary directory removal after slow filesystem operations. Check
   both browser directories during the same quiet period to reduce exit latency.
 - Keep hybrid text readable on 16-color and monochrome terminals. Let narrow

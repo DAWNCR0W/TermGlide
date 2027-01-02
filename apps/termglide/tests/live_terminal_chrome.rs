@@ -422,6 +422,52 @@ fn help_and_command_search_can_run_before_the_browser_exists() -> Result<(), Box
 }
 
 #[test]
+fn a_slow_terminal_reader_catches_up_after_the_last_animation_frame() -> Result<(), Box<dyn Error>>
+{
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut server = SlowServer::open()?;
+    let mut session = Session::open("hybrid", &browser, "", &[&server.url()?])?;
+    let mut request = server.request("/slow", session.deadline)?;
+    let document = r#"<!doctype html><body style="margin:0;font:22px monospace">
+        <div>Ready</div><div id="sky" style="height:80vh"></div>
+        <script>
+        const sky = document.getElementById('sky');
+        let count = 0;
+        function paint() {
+            if (++count < 36) {
+                sky.style.background = 'linear-gradient(' + count * 11 + 'deg, red, yellow)';
+                requestAnimationFrame(paint);
+            } else {
+                sky.style.background = 'rgb(18,52,86)';
+                requestAnimationFrame(() => requestAnimationFrame(() => fetch('/finished')));
+            }
+        }
+        document.onkeydown = event => {
+            if (event.key === 'x' && !count) requestAnimationFrame(paint);
+        };
+        </script>"#;
+    write!(
+        request,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",
+        document.len()
+    )?;
+    drop(request);
+    session.until(b"Ready")?;
+    session.input.write_all(b"x")?;
+    // Stop draining the bounded PTY reader until the page has painted its
+    // final solid color. No further input or page changes should be needed.
+    let mut done = server.request("/finished", session.deadline)?;
+    done.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")?;
+    session.until(b"48;2;18;52;86m")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
 fn slow_frame_budget_still_displays_the_last_paint_and_accepts_input() -> Result<(), Box<dyn Error>>
 {
     let browser = match discover_external_engine(None) {
