@@ -34,6 +34,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Keep forms and tabs open after a rejected paste. Handle Ctrl-C after a burst of
+  input while a page is waiting for a server response.
 - Restore the previous reader or filtered link list when closing a panel. Support
   mouse selection and multi-word filtering by label, origin and path.
 - Keep labels that fit inside menus readable in hybrid mode. Decode non-interlaced

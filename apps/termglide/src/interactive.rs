@@ -1,15 +1,17 @@
 //! Crossterm event decoding for the supervised Chrome terminal loop.
 
 use std::io;
+use std::sync::Arc;
 
 use crossterm::event::{
-    Event, EventStream, KeyCode as CrosstermKeyCode, KeyEvent as CrosstermKeyEvent,
+    Event, KeyCode as CrosstermKeyCode, KeyEvent as CrosstermKeyEvent,
     KeyEventKind as CrosstermKeyEventKind, KeyEventState, KeyModifiers,
     MouseButton as CrosstermMouseButton, MouseEvent as CrosstermMouseEvent,
     MouseEventKind as CrosstermMouseEventKind,
 };
 use futures_util::{Stream, StreamExt};
 use tg_browser::ShellInputEvent;
+use tg_core::Cancellation;
 use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, MouseButton};
 use thiserror::Error;
 
@@ -37,21 +39,59 @@ pub enum InteractiveEvent {
     Quit,
 }
 
-pub(crate) fn external_crossterm_events()
--> impl Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin {
-    EventStream::new().flat_map(|event| {
-        let event = match event {
-            Ok(event) => translate_external_crossterm_event(event),
-            Err(error) => Err(InteractiveError::Io(error)),
-        };
-        // Unix terminals normally report only presses. Windows supplies native releases.
-        let release = if cfg!(unix) {
-            event.as_ref().ok().and_then(key_release).map(Ok)
-        } else {
-            None
-        };
-        futures_util::stream::iter(std::iter::once(event).chain(release))
-    })
+/// Queue physical events while Chrome is busy. Translate keys and synthesize
+/// releases only as the session consumes them, so a single Unix key uses one
+/// slot and allocates no text while waiting. The queue grows in blocks.
+pub(crate) fn external_crossterm_events(
+    quit: Cancellation,
+    mut terminal: impl Stream<Item = io::Result<Event>> + Unpin,
+) -> (
+    impl Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin,
+    impl Future<Output = bool>,
+) {
+    const EVENTS: usize = 8192;
+    const PASTE_BYTES: usize = 1024 * 1024;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(EVENTS);
+    let pump = async move {
+        let budget = Arc::new(tokio::sync::Semaphore::new(PASTE_BYTES));
+        while let Some(event) = terminal.next().await {
+            let permit = match &event {
+                Ok(Event::Key(key)) if is_quit_key(*key) => {
+                    quit.cancel();
+                    return true;
+                }
+                // Share a byte budget across pastes. A single larger string
+                // takes the entire budget and is validated by the active view.
+                Ok(Event::Paste(text)) => {
+                    let bytes = text.len().min(PASTE_BYTES) as u32;
+                    let Ok(permit) = budget.clone().acquire_many_owned(bytes).await else {
+                        break;
+                    };
+                    Some(permit)
+                }
+                _ => None,
+            };
+            if tx.send((event, permit)).await.is_err() {
+                break;
+            }
+        }
+        false
+    };
+    let events =
+        futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)).flat_map(|(event, _permit)| {
+            let event = match event {
+                Ok(event) => translate_external_crossterm_event(event),
+                Err(error) => Err(InteractiveError::Io(error)),
+            };
+            // Unix terminals normally report only presses. Windows supplies native releases.
+            let release = if cfg!(unix) {
+                event.as_ref().ok().and_then(key_release).map(Ok)
+            } else {
+                None
+            };
+            futures_util::stream::iter(std::iter::once(event).chain(release))
+        });
+    (events, pump)
 }
 
 fn key_release(event: &InteractiveEvent) -> Option<InteractiveEvent> {
@@ -263,12 +303,63 @@ mod tests {
         MouseEvent, MouseEventKind,
     };
     use tg_browser::ShellInputEvent;
+    use tg_core::Cancellation;
     use tg_terminal::{InputEvent, MouseButton};
 
     use super::{
         InteractiveEvent, UnsupportedInputFeature, key_release, translate_crossterm_event,
         translate_external_crossterm_event,
     };
+
+    #[tokio::test]
+    async fn quit_is_seen_before_a_slow_consumer_drains_a_burst() -> Result<(), Box<dyn Error>> {
+        let quit = Cancellation::new();
+        let keys = (0..4096)
+            .map(|_| {
+                Ok(Event::Key(KeyEvent::new(
+                    CrosstermKeyCode::Char('x'),
+                    KeyModifiers::NONE,
+                )))
+            })
+            .chain(std::iter::once(Ok(Event::Key(KeyEvent::new(
+                CrosstermKeyCode::Char('c'),
+                KeyModifiers::CONTROL,
+            )))));
+        let (_waiting, pump) =
+            super::external_crossterm_events(quit.clone(), futures_util::stream::iter(keys));
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), pump).await?);
+        assert!(quit.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paste_budget_releases_capacity_without_reordering() -> Result<(), Box<dyn Error>> {
+        use futures_util::StreamExt;
+        let source = futures_util::stream::iter([
+            Ok(Event::Paste("a".repeat(1024 * 1024 + 1))),
+            Ok(Event::Paste("second".to_owned())),
+            Ok(Event::Resize(80, 24)),
+        ]);
+        let (mut events, pump) = super::external_crossterm_events(Cancellation::new(), source);
+        tokio::pin!(pump);
+        assert!(futures_util::poll!(pump.as_mut()).is_pending());
+        assert!(matches!(events.next().await.transpose()?,
+            Some(InteractiveEvent::Input(ShellInputEvent::Terminal(InputEvent::Paste(s)))) if s.len() == 1024 * 1024 + 1
+        ));
+        assert!(!tokio::time::timeout(std::time::Duration::from_secs(2), pump).await?);
+        assert!(matches!(events.next().await.transpose()?,
+            Some(InteractiveEvent::Input(ShellInputEvent::Terminal(InputEvent::Paste(s)))) if s == "second"
+        ));
+        assert_eq!(
+            events.next().await.transpose()?,
+            Some(InteractiveEvent::Resize {
+                columns: 80,
+                rows: 24
+            })
+        );
+        assert!(events.next().await.is_none());
+        Ok(())
+    }
 
     #[test]
     fn terminal_key_release_preserves_key_without_repeating_text() -> Result<(), Box<dyn Error>> {

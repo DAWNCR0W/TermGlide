@@ -171,6 +171,8 @@ is discarded when the field closes. TermGlide keeps file paths and data URLs out
 
 When an editable field has focus, printable shortcuts go to the page. Use the function keys
 or `Ctrl-L` in a form. The last terminal row is reserved for local controls.
+TermGlide rejects a bracketed paste into a webpage if it exceeds 64 KiB of UTF-8 or
+contains a NUL byte. The page stays open and the existing text is preserved.
 
 TermGlide dismisses JavaScript alerts, confirmations and prompts
 so that a hidden dialog cannot block keyboard input. TermGlide never answers yes to

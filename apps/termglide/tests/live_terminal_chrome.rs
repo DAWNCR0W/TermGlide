@@ -279,10 +279,46 @@ fn ctrl_c_stops_a_navigation_while_the_server_is_still_waiting_to_respond()
     let mut session = Session::open("hybrid", &browser, "", &[&server.url()?])?;
     let socket = server.request("/slow", session.deadline)?;
     session.until(b"Loading page")?;
+    // The server never answers. A burst of queued key events must not
+    // prevent the input pump from reaching the following Ctrl-C.
+    session.input.write_all(&[b'x'; 512])?;
     session.deadline = Instant::now() + Duration::from_secs(5);
     let tail = session.finish()?;
     assert!(tail.contains("\x1b[?25h"));
     drop(socket);
+    Ok(())
+}
+
+#[test]
+fn rejected_pastes_leave_the_form_and_session_intact() -> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let page = r#"<!doctype html><body style="font:22px monospace">
+        <div id="status"></div><textarea id="box"></textarea>
+        <script>
+            const box = document.getElementById('box'), label = document.getElementById('status');
+            box.focus();
+            label.textContent = 'Ready';
+            box.oninput = () => {
+                label.textContent = box.value === 'ab' ? 'Start' : box.value === 'abcd' ? 'Done' : 'Unexpected';
+                document.body.style.background = box.value === 'ab' ? 'silver' : 'white';
+            };
+        </script>"#;
+    let mut session = Session::open("hybrid", &browser, page, &[])?;
+    session.until(b"Ready")?;
+    session.input.write_all(b"\x1b[200~ab\x1b[201~")?;
+    session.until(b"Start")?;
+    session.input.write_all(b"\x1b[200~not\0text\x1b[201~")?;
+    session.until(b"Paste rejected (NUL byte)")?;
+    let oversized = "x".repeat(tg_browser::ExternalInputLimits::BROWSER_DEFAULT.max_text_bytes + 1);
+    write!(session.input, "\x1b[200~{oversized}\x1b[201~")?;
+    session.until(b"Paste rejected (over 64 KiB)")?;
+    session.input.write_all(b"\x1b[200~cd\x1b[201~")?;
+    session.until(b"Done")?;
+    session.finish()?;
     Ok(())
 }
 
