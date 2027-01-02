@@ -926,7 +926,7 @@ where
             {
                 state.open_reader(engine).await;
             }
-            run_loop(&mut running,&mut state,&mut events,writer,cancellation,&limits,&mut progress).await
+            Box::pin(run_loop(&mut running,&mut state,&mut events,writer,cancellation,&limits,&mut progress)).await
         }=>outcome,
     };
     let operation = reason.map(|reason| ExternalInteractiveReport {
@@ -1002,7 +1002,7 @@ pub async fn run_terminal_with_options(
             }
             false
         };
-        let session = run_with_options(
+        let mut session = Box::pin(run_with_options(
             request,
             events,
             &mut writer,
@@ -1010,8 +1010,7 @@ pub async fn run_terminal_with_options(
             limits,
             options,
             true,
-        );
-        tokio::pin!(session);
+        ));
         tokio::select! {
             result=&mut session=>result,
             was_quit=pump=>{

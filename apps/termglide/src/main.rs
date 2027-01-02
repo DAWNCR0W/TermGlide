@@ -488,19 +488,12 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     let runtime = runtime_options(&cli)?;
     let cancellation = Cancellation::new();
     if is_interactive_request(&cli) {
-        return run_chrome(&cli, &runtime, &cancellation).await;
+        return run_interactive(&cli, &runtime, &cancellation).await;
     }
 
-    // Signal handling belongs to the executable. Wait for browser shutdown and
-    // private profile removal before returning a conventional signal exit code.
-    let operation = async {
-        if matches!(cli.command, Some(Command::Doctor)) {
-            print_doctor(&cli, &runtime, &cancellation).await
-        } else {
-            run_chrome(&cli, &runtime, &cancellation).await
-        }
-    };
-    tokio::pin!(operation);
+    // Give the signal race a single stable pointer rather than nesting the
+    // terminal event loop and all automation futures in the dispatcher.
+    let mut operation = Box::pin(run_scripted(&cli, &runtime, &cancellation));
     tokio::select! {
         biased;
         signal=tg_platform::shutdown_signal()=>{
@@ -516,34 +509,42 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     }
 }
 
-async fn run_chrome(
+async fn run_interactive(
     cli: &Cli,
     runtime: &RuntimeOptions,
     cancellation: &Cancellation,
 ) -> Result<(), AppError> {
     let target = command_target(cli, &runtime.config)?;
-    if is_interactive_request(cli) {
-        let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
-        let request = external_request(cli, runtime, &target, runtime.graphics, true);
-        external_interactive::run_terminal_with_options(
-            request,
-            cancellation,
-            external_interactive::ExternalInteractiveLimits::default(),
-            external_interactive::InteractiveOptions {
-                search_template: runtime.config.browser.default_search.clone(),
-                reader: cli.reader,
-                graphics: runtime.graphics,
-                hybrid: runtime.hybrid,
-                custom_viewport: cli.viewport.is_some(),
-                initial_tabs,
-                freeze_background: cli.freeze_background,
-                max_fps: cli.max_fps,
-            },
-        )
-        .await?;
-        return Ok(());
-    }
+    let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
+    let request = external_request(cli, runtime, &target, runtime.graphics, true);
+    Box::pin(external_interactive::run_terminal_with_options(
+        request,
+        cancellation,
+        external_interactive::ExternalInteractiveLimits::default(),
+        external_interactive::InteractiveOptions {
+            search_template: runtime.config.browser.default_search.clone(),
+            reader: cli.reader,
+            graphics: runtime.graphics,
+            hybrid: runtime.hybrid,
+            custom_viewport: cli.viewport.is_some(),
+            initial_tabs,
+            freeze_background: cli.freeze_background,
+            max_fps: cli.max_fps,
+        },
+    ))
+    .await?;
+    Ok(())
+}
 
+async fn run_scripted(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
+    if matches!(cli.command, Some(Command::Doctor)) {
+        return print_doctor(cli, runtime, cancellation).await;
+    }
+    let target = command_target(cli, &runtime.config)?;
     let output = external_output_kind(cli);
     let graphics = match output {
         external::ExternalOutputKind::SnapshotAnsi | external::ExternalOutputKind::RenderOnce => {
@@ -562,12 +563,12 @@ async fn run_chrome(
             scope: scope.map(str::to_owned),
             timeout: std::time::Duration::from_millis(cli.wait_timeout_ms.unwrap_or(10_000)),
         });
-    let page = external::render_when_ready(
+    let page = Box::pin(external::render_when_ready(
         request,
         graphics.map_or(output, external::ExternalOutputKind::Graphics),
         wait.as_ref(),
         cancellation,
-    )
+    ))
     .await?;
     if cancellation.is_cancelled() {
         return Ok(());
@@ -1478,5 +1479,15 @@ mod tests {
             cdp_timeout.exit_code(),
             ErrorKind::Internal.automation_exit_code()
         );
+    }
+
+    #[test]
+    fn command_dispatch_has_a_small_future() -> Result<(), Box<dyn Error>> {
+        // Avoid embedding the interactive browser loop inside the signal race
+        // for one-shot commands. Windows has a small default main-thread stack.
+        let cli = Cli::try_parse_from(["termglide", "doctor"])?;
+        let size = std::mem::size_of_val(&super::run(cli));
+        assert!(size < 32 * 1024, "command dispatch occupies {size} bytes");
+        Ok(())
     }
 }
