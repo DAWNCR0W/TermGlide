@@ -1067,6 +1067,9 @@ where
                 .await?;
                 if changed {
                     state.pacing.painted(streamed.then_some(started));
+                    if streamed && let Some(engine) = running.as_mut() {
+                        engine.feed.published(started, Instant::now());
+                    }
                     increment(&mut stats.frames_written)?;
                 }
                 refresh.painted(changed);
@@ -1095,7 +1098,7 @@ where
         let deadline = if engine.feed.pending.is_some() {
             Some(state.pacing.next(Instant::now()))
         } else if engine.feed.active {
-            fallback_at
+            fallback_at.or_else(|| engine.feed.verification(&state.pacing))
         } else {
             Some(refresh.deadline)
         };

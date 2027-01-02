@@ -2,13 +2,48 @@
 //! are needed for idle tabs. The caller can still drive a deterministic snapshot loop.
 use super::{ExternalInteractiveError as Error, RunningExternalEngine as Engine};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tg_network::{CdpError, CdpEvent};
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Feed {
     pub(super) active: bool,
     failed: bool,
     pub(super) pending: Option<String>,
+    delayed: bool,
+    verify_at: Option<Instant>,
+}
+
+impl Feed {
+    const STALL: Duration = Duration::from_millis(50);
+    const QUIET: Duration = Duration::from_millis(160);
+
+    // Chrome can skip paints while earlier frames await acknowledgement.
+    // Only arm a single fresh capture after a delayed frame changed the TTY.
+    // A healthy stream or an unchanged first frame needs no polling.
+    fn received(&mut self, now: Instant, age: Option<Duration>) {
+        self.delayed = age.is_some_and(|age| age >= Self::STALL);
+        if self.verify_at.is_some() {
+            self.verify_at = Some(now + Self::QUIET);
+        }
+    }
+
+    pub(super) fn published(&mut self, start: Instant, end: Instant) {
+        if self.delayed || end.saturating_duration_since(start) >= Self::STALL {
+            self.verify_at = Some(end + Self::QUIET);
+        }
+    }
+
+    pub(super) fn verification(&self, pacing: &Pacing) -> Option<Instant> {
+        self.verify_at.map(|at| at.max(pacing.next(at)))
+    }
+
+    fn reset_frames(&mut self) {
+        self.pending = None;
+        self.delayed = false;
+        self.verify_at = None;
+    }
 }
 
 impl Engine {
@@ -35,7 +70,7 @@ impl Engine {
     }
 
     pub(super) async fn stop_feed(&mut self) -> Result<(), Error> {
-        self.feed.pending = None;
+        self.feed.reset_frames();
         if self.feed.active {
             self.feed.active = false;
             let mut target = self.cdp.session(self.target_session_id.clone())?;
@@ -58,16 +93,29 @@ impl Engine {
         let Value::String(data) = event.params["data"].take() else {
             return Err(CdpError::InvalidResponse("screencast image").into());
         };
+        let swapped = event.params["metadata"]["timestamp"].as_f64();
         let mut target = self.cdp.session(self.target_session_id.clone())?;
         match target
             .send("Page.screencastFrameAck", json!({"sessionId":sequence}))
             .await
         {
             Ok(_) => {
+                // The optional CDP swap time is seconds since the Unix epoch.
+                // It is used only to detect backlog. Deadlines stay monotonic.
+                let age = swapped
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .and_then(|then| {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .ok()?
+                            .checked_sub(then)
+                    });
+                self.feed.received(Instant::now(), age);
                 self.feed.pending = Some(data);
                 Ok(true)
             }
             Err(CdpError::Protocol(_)) => {
+                self.feed.reset_frames();
                 self.feed.active = false;
                 self.feed.failed = true;
                 Ok(false)
@@ -76,9 +124,6 @@ impl Engine {
         }
     }
 }
-
-use std::time::Duration;
-use tokio::time::Instant;
 
 /// Schedule only frames the browser has actually produced. Keep acknowledging
 /// the stream, overwriting its single pending image between deadlines. A paused
@@ -134,6 +179,44 @@ impl Pacing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_frames_get_one_quiet_check_but_normal_streams_do_not() -> Result<(), Error> {
+        let now = Instant::now();
+        let pacing = Pacing::new(None)?;
+        let mut feed = Feed::default();
+        feed.received(now, None);
+        feed.published(now, now + Duration::from_millis(5));
+        assert_eq!(feed.verification(&pacing), None);
+        let later = now + Feed::STALL;
+        feed.published(now, later);
+        assert_eq!(feed.verification(&pacing), Some(later + Feed::QUIET));
+        let next = later + Duration::from_millis(20);
+        feed.received(next, Some(Duration::ZERO));
+        assert_eq!(feed.verification(&pacing), Some(next + Feed::QUIET));
+        feed.reset_frames();
+        assert_eq!(feed.verification(&pacing), None);
+        feed.received(next, Some(Feed::STALL));
+        // A duplicate after restarting the feed does not publish anything.
+        assert_eq!(feed.verification(&pacing), None);
+        feed.published(next, next);
+        assert_eq!(feed.verification(&pacing), Some(next + Feed::QUIET));
+        Ok(())
+    }
+
+    #[test]
+    fn a_quiet_check_cannot_bypass_the_frame_budget() -> Result<(), Error> {
+        let now = Instant::now();
+        let mut pacing = Pacing::new(Some(1))?;
+        let mut feed = Feed::default();
+        pacing.painted(Some(now));
+        feed.published(now, now + Feed::STALL);
+        assert_eq!(
+            feed.verification(&pacing),
+            Some(now + Duration::from_secs(1))
+        );
+        Ok(())
+    }
 
     #[test]
     fn automatic_pacing_allows_a_burst_after_input_then_coalesces() -> Result<(), Error> {
