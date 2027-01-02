@@ -1,5 +1,8 @@
 //! Broad local-Chrome coverage through the supervised external-engine and CDP boundaries.
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -465,18 +468,8 @@ impl LoopbackFixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let origin = Url::parse(&format!("http://{address}/"))?;
-        let (shutdown, mut receiver) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut receiver => return Ok(()),
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted?;
-                        serve_connection(stream).await?;
-                    }
-                }
-            }
-        });
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(loopback::serve(listener, receiver, serve_connection));
         Ok(Self {
             origin,
             shutdown: Some(shutdown),
@@ -563,13 +556,16 @@ async fn read_request(stream: &mut TcpStream) -> TestResult<Option<String>> {
                 "loopback request exceeded its body/header bound",
             ));
         }
-        let read = match timeout(HTTP_TIMEOUT, stream.read(&mut bytes[used..]))
-            .await
-            .map_err(|_| test_error("loopback request read timed out"))?
-        {
-            Ok(read) => read,
-            Err(error) if client_gone(&error) => return Ok(None),
-            Err(error) => return Err(Box::new(error)),
+        let read = match timeout(HTTP_TIMEOUT, stream.read(&mut bytes[used..])).await {
+            Ok(Ok(read)) => read,
+            Ok(Err(error)) if client_gone(&error) => return Ok(None),
+            Ok(Err(error)) => return Err(Box::new(error)),
+            Err(_) if used == 0 => return Ok(None),
+            Err(_) => {
+                return Err(test_error(
+                    "loopback request read timed out after partial input",
+                ));
+            }
         };
         if read == 0 {
             return Ok(None);

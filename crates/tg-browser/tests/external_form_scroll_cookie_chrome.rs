@@ -4,6 +4,9 @@
 //! state and bounded terminal projections. It neither embeds a real site's behavior nor depends
 //! on a streamed browser display.
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -715,18 +718,8 @@ impl LoopbackFixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let origin = Url::parse(&format!("http://{address}/"))?;
-        let (shutdown, mut receiver) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut receiver => return Ok(()),
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted?;
-                        serve_connection(stream).await?;
-                    }
-                }
-            }
-        });
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(loopback::serve(listener, receiver, serve_connection));
         Ok(Self {
             origin,
             shutdown: Some(shutdown),
