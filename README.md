@@ -60,9 +60,11 @@ _The same page reconstructed from live image transfers with Kitty’s native scr
 and libsixel. The images show the graphics area without the text status bar._
 
 Automatic selection recognizes Kitty, Ghostty and common Sixel hints such as `TERM=foot`.
-An interactive 256-color or truecolor terminal with JavaScript enabled normally gets
-hybrid mode when no graphics protocol is advertised. Auto selection avoids image protocols
-in multiplexers, pipes and snapshots. Explicitly choose `--renderer sixel` or `--renderer kitty`
+An interactive Unicode terminal with JavaScript enabled normally gets hybrid mode
+when no graphics protocol is advertised. The text layer also works with `--color 16`
+and `--color mono`. Set `NO_COLOR` for monochrome output with automatic selection.
+Auto selection avoids image protocols in multiplexers, pipes and snapshots.
+Explicitly choose `--renderer sixel` or `--renderer kitty`
 only on a compatible terminal. When a terminal omits pixel dimensions, TermGlide uses
 8 × 16 pixels per cell for the missing axes. You can override
 both dimensions if the Sixel image and mouse do not line up. For example, run

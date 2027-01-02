@@ -1202,10 +1202,10 @@ mod tests {
                 .previous()
                 .and_then(|surface| surface.get(0, 0))
                 .map(|cell| cell.background),
-            Some(crate::Color::Indexed(24))
+            Some(crate::Color::Indexed(23))
         );
         let ansi = std::str::from_utf8(output.output())?;
-        assert!(ansi.contains("\x1b[0;39;48;5;24m"));
+        assert!(ansi.contains("\x1b[0;39;48;5;23m"));
         assert!(!ansi.contains("48;2;18;52;86"));
         Ok(())
     }

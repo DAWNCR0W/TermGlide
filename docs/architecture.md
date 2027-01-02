@@ -31,6 +31,10 @@ CLI/config -> isolated Chrome process -> loopback CDP -> PNG/DOM/text/accessibil
 5. The CDP connection, Chrome process, temporary profile, and terminal state are cleaned up on every
    exit path. Combined operation/cleanup failures retain both causes.
 
+The native Chrome window starts at a minimum of 320 × 240 to keep the compositor
+responsive on small terminals. CDP sets the requested CSS viewport and scale before
+navigation. Input mapping and frame projection use those page dimensions.
+
 ## Live views
 
 The empty start prompt is local. Once a page is requested, all tabs share the same isolated
@@ -62,6 +66,9 @@ before the session releases graphics and closes the browser.
 - **Hybrid** measures visible text in Chrome, overlays printable graphemes on the projected
   cells, reduces colors for the terminal and sends only changed cell runs. The text layer
   avoids editable content and falls back to graphics when runs collide or do not fit.
+  Monochrome keeps the glyphs. The 16-color path uses the basic and bright
+  [SGR codes](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html). The 256-color
+  path compares the closest cube color to the closest gray level by squared RGB distance.
 - **Kitty and Sixel** partition the viewport into at most 32 bands aligned with cell rows.
   The renderer compares decoded pixels against the previous frame. Kitty uses separate
   image IDs for changed bands. Sixel emits changed bands at absolute positions and uses

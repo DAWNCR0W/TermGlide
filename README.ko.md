@@ -95,8 +95,9 @@ termglide --ui-language ko https://github.com/DAWNCR0W/TermGlide --tab https://e
 
 ## 화면 방식 선택
 
-보통은 기본값인 `auto`로 충분합니다. 일반 색상 터미널에서는 `--renderer hybrid`로
-글자를 선명하게 표시할 수 있습니다. 지원 터미널에서는 `--renderer kitty` 또는
+보통은 기본값인 `auto`로 충분합니다. `--renderer hybrid`는 웹페이지 글자를 터미널
+글꼴로 그립니다. 16색 터미널은 `--color 16`, 흑백 화면은 `--color mono`로 지정할 수
+있습니다. 두 설정 모두 글자 표시를 지원합니다. 지원 터미널에서는 `--renderer kitty` 또는
 `--renderer sixel`로 브라우저 화면을 이미지로 표시합니다. 글자나 그림이 잘 맞지 않으면
 `--renderer quadrant` 또는 읽기 모드를 사용해 보세요.
 

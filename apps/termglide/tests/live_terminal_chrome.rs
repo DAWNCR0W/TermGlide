@@ -351,6 +351,47 @@ fn an_unfinished_image_does_not_delay_the_first_text_paint() -> Result<(), Box<d
 }
 
 #[test]
+fn a_small_braille_view_can_repeatedly_show_and_clear_demo_hints() -> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut session = Session::open("braille", &browser, "", &["--demo"])?;
+    session.until(b"g URL")?;
+    session.input.write_all(b"h")?;
+    session.until(b"Tab Select")?;
+    session.input.write_all(b"\t\t")?;
+    session.until(b"Change sky")?;
+    session.input.write_all(b"\x1b")?;
+    session.until(b"g URL")?;
+    session.input.write_all(b"h")?;
+    session.until(b"Tab Select")?;
+    session.input.write_all(b"s")?;
+    session.until(b"g URL")?;
+    session.input.write_all(b"r")?;
+    session.until(b"Moonlight")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
+fn limited_palettes_keep_text_without_extended_colors() -> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for (renderer, color) in [("auto", "mono"), ("hybrid", "16")] {
+        let mut session = Session::open(renderer, &browser, DOCUMENT, &["--color", color])?;
+        let frame = session.until("한글".as_bytes())?;
+        assert!(!frame.contains("38;") && !frame.contains("48;"));
+        session.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn the_korean_start_menu_switches_language_without_starting_chrome() -> Result<(), Box<dyn Error>> {
     let missing = std::env::temp_dir().join("termglide-missing-test-browser");
     let mut session = Session::open("hybrid", &missing, "", &["--ui-language", "ko"])?;

@@ -34,6 +34,10 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Keep hybrid text readable on 16-color and monochrome terminals. Match page
+  colors to the nearest fixed 256-color cube entry or gray level.
+- Avoid screenshot stalls in small terminals and keep the demo's button visible
+  in compact layouts. Preserve exact CSS viewport and screenshot dimensions.
 - Keep forms and tabs open after a rejected paste. Handle Ctrl-C after a burst of
   input while a page is waiting for a server response.
 - Restore the previous reader or filtered link list when closing a panel. Support

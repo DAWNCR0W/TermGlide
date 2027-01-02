@@ -1120,9 +1120,29 @@ fn color_to_rgb(color: Color) -> Option<(u8, u8, u8)> {
     }
 }
 
-fn quantize_ansi256((red, green, blue): (u8, u8, u8)) -> u8 {
-    let quantize = |value: u8| ((u16::from(value) * 5 + 127) / 255) as u8;
-    16 + quantize(red) * 36 + quantize(green) * 6 + quantize(blue)
+fn quantize_ansi256(pixel: (u8, u8, u8)) -> u8 {
+    // Find the nearest of the 216 fixed cube colors independently per
+    // channel. Its first step is 0 to 95, then steps are 40 units apart.
+    let component = |value: u8| match value {
+        0..=47 => 0,
+        48..=115 => 1,
+        116..=155 => 2,
+        156..=195 => 3,
+        196..=235 => 4,
+        _ => 5,
+    };
+    let (r, g, b) = pixel;
+    let cube = 16 + component(r) * 36 + component(g) * 6 + component(b);
+    // The nearest of the 24 gray levels is closest to the channel mean.
+    // Round halfway values down, matching the lower-index tie break above.
+    let sum = u16::from(r) + u16::from(g) + u16::from(b);
+    let level = ((sum.saturating_sub(3 * 8) + 14) / 30).min(23);
+    let gray = 232 + level as u8;
+    if color_distance(pixel, indexed_color(gray)) < color_distance(pixel, indexed_color(cube)) {
+        gray
+    } else {
+        cube
+    }
 }
 
 fn quantize_ansi16(pixel: (u8, u8, u8)) -> u8 {
@@ -1169,5 +1189,33 @@ fn map_surface_error(error: SurfaceError) -> TerminalTransactionError {
     match error {
         SurfaceError::OutputLimit => TerminalTransactionError::OutputLimit,
         other => TerminalTransactionError::Surface(other),
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::{color_distance, indexed_color, quantize_ansi256};
+
+    #[test]
+    fn all_fixed_palette_entries_round_trip() {
+        for index in 16..=255 {
+            assert_eq!(quantize_ansi256(indexed_color(index)), index);
+        }
+    }
+
+    #[test]
+    fn nearest_color_matches_a_full_search_including_ties_and_dark_grays() {
+        let values = [
+            0, 8, 13, 28, 47, 48, 95, 115, 116, 135, 155, 156, 195, 196, 235, 236, 238, 255,
+        ];
+        for r in values {
+            for g in values {
+                for b in values {
+                    let pixel = (r, g, b);
+                    let best = (16..=255).min_by_key(|i| color_distance(pixel, indexed_color(*i)));
+                    assert_eq!(Some(quantize_ansi256(pixel)), best, "{pixel:?}");
+                }
+            }
+        }
     }
 }
