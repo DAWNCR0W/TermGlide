@@ -462,6 +462,70 @@ mod tests {
     }
 
     #[test]
+    fn search_selects_only_the_chosen_occurrence_and_spans_wrapped_lines() -> io::Result<()> {
+        let mut reader = Reader::new("prefix aBc abc suffix", 31, 3);
+        reader.find("abc");
+        reader.handle_input(&key(KeyCode::Character('n')));
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("prefix aBc \x1b[7mabc\x1b[0m suffix"));
+        reader.find("abc abc");
+        reader.resize(6, 3);
+        output.clear();
+        reader.draw(&mut output)?;
+        let drawn = String::from_utf8_lossy(&output);
+        assert!(drawn.contains("\x1b[7maBc\x1b[0m"));
+        assert!(drawn.contains("\x1b[7mabc\x1b[0m"));
+        Ok(())
+    }
+
+    #[test]
+    fn outline_uses_visible_whole_lines_and_reflows_before_jumping() -> io::Result<()> {
+        let mut reader = Reader::new("Intro\nSee Part here\nPart\nbody\nPart\nlast", 25, 2);
+        reader.set_headings(&[
+            (1, "Intro".into()),
+            (2, "Part".into()),
+            (3, "Missing".into()),
+            (2, "Part".into()),
+        ]);
+        reader.handle_input(&key(KeyCode::Character('o')));
+        assert!(reader.status().starts_with("Outline 1/3"));
+        reader.handle_input(&key(KeyCode::End));
+        reader.resize(6, 2);
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[7mPart\x1b[0m"));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert_eq!(
+            reader.lines[reader.top].start,
+            reader.text.rfind("Part").unwrap_or_default()
+        );
+        reader.handle_input(&key(KeyCode::Home));
+        reader.handle_input(&key(KeyCode::Tab));
+        assert_eq!(
+            reader.lines[reader.top].start,
+            reader.text.find("\nPart").unwrap_or_default() + 1
+        );
+        reader.handle_input(&key(KeyCode::Character('o')));
+        reader.handle_input(&key(KeyCode::Escape));
+        assert!(reader.outline.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_reanchors_a_selection_below_a_new_paragraph() {
+        let mut reader = Reader::new("first\nneedle A\nneedle B\nlast", 30, 2);
+        reader.find("needle");
+        reader.handle_input(&key(KeyCode::Character('n')));
+        reader.refresh("new\nneedle 0\nfirst\nneedle A\nneedle B\nlast", &[]);
+        assert_eq!(&reader.text[reader.lines[reader.top].clone()], "needle B");
+        assert!(reader.status().starts_with("Match 3/3"));
+        reader.refresh("changed", &[]);
+        assert_eq!(reader.top, 0);
+        assert!(reader.status().starts_with("No matches"));
+    }
+
+    #[test]
     fn jumping_to_an_article_keeps_the_whole_document_available() {
         let mut reader = Reader::new("Menu\nLinks\n제목\n\nHello\nMore", 40, 2);
         reader.jump_to_article("제목\n\nHello");
