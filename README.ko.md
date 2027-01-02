@@ -1,15 +1,21 @@
 # TermGlide 한국어 안내서
 
-[English](README.md) · [최신 버전](https://github.com/DAWNCR0W/TermGlide/releases/latest) · [변경 내역](CHANGELOG.md)
+[English](README.md) · [릴리스 목록](https://github.com/DAWNCR0W/TermGlide/releases) · [변경 내역](CHANGELOG.md)
 
 TermGlide는 터미널에서 웹페이지를 보고 조작하는 브라우저입니다. 로컬 Chrome이나
-Chromium이 페이지를 열고, TermGlide가 화면을 터미널에 맞게 그립니다. 이 안내서는
-1.3 버전 기준입니다.
+Chromium이 페이지를 열고, TermGlide가 화면을 터미널에 맞게 그립니다.
 
 ## 첫 실행
 
-[릴리스 페이지](https://github.com/DAWNCR0W/TermGlide/releases/latest)에서 운영체제에 맞는
-압축 파일과 같은 플랫폼의 `SHA256SUMS-*` 파일을 받으세요.
+이 안내서는 1.3 버전 기준입니다. 1.2.0에는 한국어 메뉴와 내장 데모가 없습니다.
+1.3.0 배포 전에는 Rust 1.92로 이 소스를 빌드해 `target/release`에서 실행하세요.
+
+```console
+cargo build --locked --release -p termglide
+```
+
+1.3.0 배포 후에는 [릴리스 목록](https://github.com/DAWNCR0W/TermGlide/releases)에서
+운영체제에 맞는 압축 파일과 같은 플랫폼의 `SHA256SUMS-*` 파일을 받으세요.
 
 | 환경 | 압축 파일 |
 | --- | --- |
@@ -61,7 +67,8 @@ termglide --ui-language ko https://github.com/DAWNCR0W/TermGlide --tab https://e
 | 본문 읽기 | `r` 또는 `F2`, `j`와 `k`로 한 줄씩 이동 |
 | 페이지에서 찾기 | `Ctrl-F`, 검색어 입력, `Enter`로 다음 결과, `↑`로 이전 결과 |
 | 읽기 모드에서 찾기 | `/`로 검색, `n`과 `N`으로 다음과 이전 결과 |
-| 긴 문서의 제목 사이 이동 | 읽기 모드에서 `Tab`, `Shift-Tab` 또는 `o`로 목차 열기 |
+| 긴 문서의 제목 사이 이동 | 읽기 모드에서 `Tab`으로 다음 제목, `Shift-Tab`으로 이전 제목 |
+| 목차 열기 | 읽기 모드에서 `o`를 누르고 방향키로 제목을 고른 뒤 `Enter`로 이동 |
 | 변경된 본문 가져오기 | 읽기 모드에서 `Ctrl-R`로 열린 문서의 텍스트만 다시 읽기 |
 | 도움말과 취소 | `?` 또는 `F1`, `Esc`로 이전 화면 |
 | 종료 | `Ctrl-C` |
