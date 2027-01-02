@@ -10,6 +10,15 @@ mod isolated;
 mod links;
 mod reader;
 
+/// A self-contained document that works without an internet connection.
+pub fn demo_url() -> String {
+    let html = include_bytes!("../../../docs/demo.html");
+    let encoded = url::form_urlencoded::byte_serialize(html)
+        .collect::<String>()
+        .replace('+', "%20");
+    format!("data:text/html;charset=utf-8,{encoded}")
+}
+
 pub use external_interactive::{
     ExternalInteractiveCleanupError, ExternalInteractiveError, ExternalInteractiveExitReason,
     ExternalInteractiveLimits, ExternalInteractiveReport, ExternalInteractiveUnsupportedEvent,

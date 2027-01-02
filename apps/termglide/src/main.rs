@@ -74,6 +74,9 @@ struct Cli {
     command: Option<Command>,
     /// Open a URL or search for a phrase
     url_or_query: Option<String>,
+    /// Open the built-in offline demo
+    #[arg(long, conflicts_with = "url_or_query")]
+    demo: bool,
     /// Start in the text reader, or emit plain text when piped
     #[arg(long)]
     reader: bool,
@@ -291,6 +294,8 @@ enum AppError {
     FreezeRequiresTerminal,
     #[error("--max-fps requires an interactive terminal")]
     FpsRequiresTerminal,
+    #[error("--demo opens a page and cannot be combined with a subcommand")]
+    DemoWithCommand,
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -303,6 +308,7 @@ impl AppError {
             | Self::DataLimit
             | Self::FreezeRequiresTerminal
             | Self::FpsRequiresTerminal
+            | Self::DemoWithCommand
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -385,6 +391,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if cli.demo && cli.command.is_some() {
+        return Err(AppError::DemoWithCommand);
+    }
     if !cli.tab.is_empty() && !is_interactive_request(&cli) {
         return Err(AppError::TabsRequireTerminal);
     }
@@ -635,6 +644,9 @@ fn additional_tabs(inputs: &[String], config: &Config) -> Result<Vec<String>, Ap
 }
 
 fn command_target(cli: &Cli, config: &Config) -> Result<BrowserUrl, AppError> {
+    if cli.demo {
+        return Ok(BrowserUrl::parse(&termglide::demo_url())?);
+    }
     let input = match &cli.command {
         Some(Command::Inspect { url_or_query })
         | Some(Command::Snapshot { url_or_query, .. })

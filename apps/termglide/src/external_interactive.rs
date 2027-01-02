@@ -29,6 +29,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 mod controls;
+mod help;
 mod hints;
 mod live;
 mod location;
@@ -1517,7 +1518,13 @@ async fn render_view(
             View::Links(links) => {
                 links.draw(&mut output, state.columns, state.rows.saturating_sub(1))?
             }
-            View::Help => controls::draw_help(&mut output, state.columns, state.rows)?,
+            View::Help => help::draw(
+                &mut output,
+                state.columns,
+                state.rows,
+                state.frame.capabilities.color,
+                state.target.as_str() == ABOUT_BLANK,
+            )?,
         }
     }
     let mut controls = Vec::new();

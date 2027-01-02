@@ -17,6 +17,16 @@
   svg { display: block; width: 100%; height: clamp(84px, 25vh, 240px); margin: 20px 0 22px }
   footer { margin: 24px 0 0; padding-top: 16px; border-top: 1px solid #41505a }
   button { background: #86e7cd; color: #0c2825; font: bold 15px system-ui, sans-serif; padding: 10px 24px; border: 0; cursor: pointer }
+  @media (max-height: 460px) {
+    body { font-size: 14px; line-height: 1.35 }
+    header { padding: 6px 5% }
+    main { margin: 10px 5% }
+    h1 { margin: 6px 0; font-size: clamp(17px, 3.5vw, 24px) }
+    p, svg { margin: 7px 0 }
+    svg { height: 23vh }
+    button { padding: 6px 12px }
+    footer { margin-top: 10px; padding-top: 8px }
+  }
 </style>
 <header><strong>TermGlide</strong><a href="https://github.com/DAWNCR0W/TermGlide">View source ↗</a></header>
 <main>
@@ -37,7 +47,7 @@
     <strong id="label">Morning light</strong>
     <button onclick="toggle()" type="button">Change sky</button>
   </div>
-  <p>Click the button to repaint the landscape. Press <code>r</code> to read the text.</p>
+  <p>Press <code>h</code> and type the label beside Change sky. Press <code>r</code> to read.</p>
   <footer><a href="https://github.com/DAWNCR0W/TermGlide#readme">Getting started</a><span>Ctrl-K &nbsp; Commands</span></footer>
 </main>
 <script>

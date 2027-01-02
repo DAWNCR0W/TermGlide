@@ -185,47 +185,6 @@ fn page_status(url: &Url, columns: u16) -> String {
     }
 }
 
-pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::Result<()> {
-    const LINES: &[&str] = &[
-        "TermGlide",
-        "Browse with Chrome in your terminal",
-        "",
-        "Ctrl-K / F4       Find a tab or command",
-        "Ctrl-T / Ctrl-W   New tab / close tab",
-        "Ctrl-N / Ctrl-P   Next / previous tab",
-        "Alt-1..9 / Alt-U  Select tab / reopen URL",
-        "Alt-Enter         Open address or link in a tab",
-        "g / Ctrl-L        Enter an address or search",
-        "r / F2            Read page text",
-        "/  n  N           Find, next, previous in reader",
-        "f / F3            Filter and open links",
-        "h / F6            Label visible controls",
-        "[ / Alt+Left      Back",
-        "] / Alt+Right     Forward",
-        "+ / -             Zoom in / out",
-        "l / Ctrl-R        Reload",
-        "Tab / Enter       Focus / activate",
-        "Arrows, PgUp, PgDn or mouse wheel to scroll",
-        "",
-        "Esc               Close a panel",
-        "? / F1            Show shortcuts",
-        "Ctrl-C            Quit",
-    ];
-    let left = columns.saturating_sub(50) / 2 + 1;
-    let top = rows.saturating_sub(LINES.len() as u16) / 2 + 1;
-    write!(out, "\x1b[0m\x1b[2J\x1b[H")?;
-    for (offset, line) in LINES.iter().enumerate() {
-        let row = top + offset as u16;
-        if row >= rows {
-            break;
-        }
-        let width = line.len().min(usize::from(columns - left + 1));
-        let style = if offset == 0 { "\x1b[1;4m" } else { "" };
-        write!(out, "\x1b[{row};{left}H{style}{}\x1b[0m", &line[..width])?;
-    }
-    Ok(())
-}
-
 pub(super) fn address_url(text: &str, template: &str) -> Option<Url> {
     let input = resolve_address(text, template).ok()?;
     let url = Url::parse(input.serialized()).ok()?;

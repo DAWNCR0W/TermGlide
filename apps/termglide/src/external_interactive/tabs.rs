@@ -584,6 +584,9 @@ fn key_command(input: &InputEvent) -> Option<Command> {
     else {
         return None;
     };
+    if *code == KeyCode::Function(7) && modifiers.is_empty() {
+        return Some(Command::Demo);
+    }
     if modifiers.contains(Modifiers::CONTROL) {
         return match code {
             KeyCode::Character('t' | 'T') => Some(Command::New),
@@ -738,6 +741,15 @@ pub(super) async fn route(
             Action::Render
         }
         Command::Hints => state.open_hints(engine).await?,
+        Command::Demo => {
+            let url = Url::parse(&crate::demo_url())?;
+            if state.target.as_str() == ABOUT_BLANK {
+                state.controls.address = None;
+                controls::navigate(engine, state, url).await?
+            } else {
+                state.new_tab(engine, url, cancel, clock).await?
+            }
+        }
         Command::Links => {
             state.controls.address = None;
             controls::open_links(engine, state).await?
