@@ -987,24 +987,8 @@ pub async fn run_terminal_with_options(
         let stdout = io::stdout();
         let mut writer = stdout.lock();
         let session_cancel = cancellation.child();
-        let quit = session_cancel.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
-        let events = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
-        // Poll the real input source while Chrome is busy, including while
-        // starting or navigating. Keep ordinary input ordered and bounded.
-        let pump = async move {
-            let mut terminal = external_crossterm_events();
-            while let Some(event) = terminal.next().await {
-                if matches!(event, Ok(InteractiveEvent::Quit)) {
-                    quit.cancel();
-                    return true;
-                }
-                if tx.send(event).await.is_err() {
-                    break;
-                }
-            }
-            false
-        };
+        let (events, pump) =
+            external_crossterm_events(session_cancel.clone(), crossterm::event::EventStream::new());
         let mut session = Box::pin(run_with_options(
             request,
             events,
@@ -1193,7 +1177,22 @@ where
                 }
                 let incoming = handle_input(running, state, &input, cancellation, &clock).await?;
                 if matches!(incoming, Action::Forward) || matches!(input, InputEvent::Focus(_)) {
-                    dispatch_terminal_input(running, state, &input, cancellation).await?;
+                    match dispatch_terminal_input(running, state, &input, cancellation).await {
+                        Err(ExternalInteractiveError::Input(error))
+                            if live_terminal && matches!(input, InputEvent::Paste(_)) =>
+                        {
+                            state.controls.notice = Some(match error {
+                                ExternalInputError::TextLimit { .. } => {
+                                    "Paste rejected (over 64 KiB)"
+                                }
+                                ExternalInputError::TextContainsNul => "Paste rejected (NUL byte)",
+                                other => return Err(other.into()),
+                            });
+                            action = Action::Controls;
+                            continue;
+                        }
+                        result => result?,
+                    }
                     let release = matches!(
                         input,
                         InputEvent::Key {

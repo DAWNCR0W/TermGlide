@@ -53,8 +53,11 @@ No pacing timer is armed on an idle stream.
 The initial graphical view waits for DOM readiness for up to 350 ms after the
 navigation response. It can show text while images are still loading. The terminal
 input adapter detects a quit request during startup, navigation and other protocol
-waits. It keeps an ordered queue of at most 128 input events. Cancellation stops the
-pending operation before the session releases graphics and closes the browser.
+waits. It buffers up to 8,192 physical events in order. Synthesized Unix key releases
+are added only when events are consumed. Queued pastes share a 1 MiB budget. A larger
+paste occupies the whole budget until the active view validates it. A full queue
+applies backpressure to terminal reads. Cancellation stops the pending operation
+before the session releases graphics and closes the browser.
 
 - **Hybrid** measures visible text in Chrome, overlays printable graphemes on the projected
   cells, reduces colors for the terminal and sends only changed cell runs. The text layer

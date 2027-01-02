@@ -96,6 +96,8 @@ impl UiLanguage {
             "Local file" => "로컬 파일",
             "Data page" => "데이터 페이지",
             "Reader unavailable" => "읽기 모드를 열 수 없습니다",
+            "Paste rejected (over 64 KiB)" => "붙여넣기 거부 (64 KiB 초과)",
+            "Paste rejected (NUL byte)" => "붙여넣기 거부 (NUL 문자 포함)",
             "No readable text on this page" => "읽을 본문이 없습니다",
             "Invalid address" => "주소를 확인하세요",
             "Could not load page" => "페이지를 불러오지 못했습니다",

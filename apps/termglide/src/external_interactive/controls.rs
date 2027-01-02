@@ -526,6 +526,9 @@ async fn route_input(
         return Ok(Action::Render);
     }
     let on_page = matches!(state.controls.view, View::Page);
+    if on_page && matches!(input, InputEvent::Paste(_)) {
+        state.controls.notice = None;
+    }
     let fallback = if on_page {
         Action::Forward
     } else {
