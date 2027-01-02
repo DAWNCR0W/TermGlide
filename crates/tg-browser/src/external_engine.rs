@@ -551,19 +551,43 @@ pub enum ExternalEngineError {
     ScratchAllocationExhausted,
 }
 
-/// Finds Chrome/Chromium through an explicit override, platform-standard locations, then `PATH`.
+/// Finds Chrome/Chromium through an explicit override, an absolute
+/// `TERMGLIDE_BROWSER` location, platform-standard locations, then `PATH`.
 pub fn discover_external_engine(
     executable_override: Option<&Path>,
 ) -> Result<PathBuf, ExternalEngineError> {
+    let configured = env::var_os("TERMGLIDE_BROWSER")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let requested = requested_browser(executable_override, configured.as_deref())?;
     let platform = current_external_engine_platform();
     let environment = current_discovery_environment(platform);
     let standard_paths = standard_executable_paths_for(platform, &environment);
     discover_executable_from(
-        executable_override,
+        requested,
         &standard_paths,
         &environment.path_directories,
         platform,
     )
+}
+
+fn requested_browser<'a>(
+    explicit: Option<&'a Path>,
+    configured: Option<&'a Path>,
+) -> Result<Option<&'a Path>, ExternalEngineError> {
+    if let Some(path) = explicit {
+        return Ok(Some(path));
+    }
+    // The current folder changes during normal CLI use. A relative environment
+    // setting would silently start a different program in another checkout.
+    if let Some(path) = configured
+        && !path.is_absolute()
+    {
+        return Err(ExternalEngineError::InvalidExecutableOverride {
+            path: path.to_owned(),
+        });
+    }
+    Ok(configured)
 }
 
 fn current_external_engine_platform() -> ExternalEnginePlatform {
@@ -1439,6 +1463,26 @@ mod tests {
             parse_devtools_active_port("0\n/devtools/browser/session-id\n"),
             Err(ExternalEngineError::InvalidDevToolsActivePort { .. })
         ));
+    }
+
+    #[test]
+    fn explicit_executable_wins_and_environment_cannot_resolve_against_the_working_directory()
+    -> Result<(), ExternalEngineError> {
+        let configured = env::temp_dir().join("browser");
+        let relative = Path::new("untrusted-file");
+        assert_eq!(
+            requested_browser(None, Some(&configured))?,
+            Some(configured.as_path())
+        );
+        assert_eq!(
+            requested_browser(Some(&configured), Some(relative))?,
+            Some(configured.as_path())
+        );
+        assert!(matches!(
+            requested_browser(None, Some(relative)),
+            Err(ExternalEngineError::InvalidExecutableOverride { .. })
+        ));
+        Ok(())
     }
 
     #[test]

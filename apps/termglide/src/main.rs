@@ -28,7 +28,7 @@ use tracing_subscriber::util::SubscriberInitExt;
     long_about = None
 )]
 struct Cli {
-    /// Path to Chrome or Chromium
+    /// Path to Chrome or Chromium (overrides an absolute TERMGLIDE_BROWSER path)
     #[arg(global = true, long)]
     browser_executable: Option<PathBuf>,
     /// Terminal graphics mode (hybrid uses quadrant cells for snapshots and pipes)
@@ -881,7 +881,12 @@ async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppErro
 async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> ExternalChromeDoctor {
     let requested_executable = executable_override
         .as_ref()
-        .map(|path| path.display().to_string());
+        .map(|path| path.display().to_string())
+        .or_else(|| {
+            std::env::var_os("TERMGLIDE_BROWSER")
+                .filter(|p| !p.is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+        });
     let diagnostic = external::diagnose(executable_override).await;
     external_chrome_doctor_report(requested_executable, diagnostic)
 }
