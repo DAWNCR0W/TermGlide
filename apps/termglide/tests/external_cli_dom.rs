@@ -36,7 +36,8 @@ fn chrome_cli_e2e_dumps_dom_and_fails_closed_on_dom_quota() -> TestResult {
     let checks = run_dom_checks(&executable, temp_root.path())
         .and_then(|()| run_visible_text_checks(&executable, temp_root.path()))
         .and_then(|()| run_ready_checks(&executable, temp_root.path()))
-        .and_then(|()| run_png_checks(&executable, temp_root.path()));
+        .and_then(|()| run_png_checks(&executable, temp_root.path()))
+        .and_then(|()| run_markdown_checks(&executable, temp_root.path()));
     let cleanup = temp_root.verify_empty_and_remove();
 
     match (checks, cleanup) {
@@ -177,6 +178,41 @@ fn run_ready_checks(executable: &Path, temp_root: &Path) -> TestResult {
         let output = run_bounded_child(command, "selector rejection")?;
         require_failure_with_stderr(&output, "selector rejection", error)?;
         assert!(output.stdout.bytes.is_empty());
+    }
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_markdown_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    let html = r#"<!doctype html><meta charset=utf-8>
+        <h1>서울 안내서</h1>
+        <p>See <strong>local</strong> <a href="https://example.com/a(b)">문서</a>.</p>
+        <ol start="3"><li>Three</li><li>Four</li></ol>
+        <table><tr><th>Stop</th><th>Time</th></tr><tr><td>A|B</td><td>12</td></tr></table>
+        <pre><code class="language-rust">fn main() { /* ``` */ }</code></pre>
+        <p hidden>HiddenTitle</p>
+        <p><a href="javascript:alert(1)">Note</a></p>
+        <input value="PrivateInput"><textarea>PrivateInput</textarea>
+        <img alt="Local illustration" src="data:,">"#;
+    let url = format!(
+        "data:text/html;charset=utf-8,{}",
+        url::form_urlencoded::byte_serialize(html.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    );
+    let mut command = chrome_command(temp_root, executable);
+    command.args(["dump", "--format", "markdown", &url]);
+    let result = run_bounded_child(command, "Markdown export")?;
+    require_success(&result, "Markdown export")?;
+    let text = std::str::from_utf8(&result.stdout.bytes)?;
+    assert!(text.contains("# 서울 안내서"));
+    assert!(text.contains("See **local** [문서](https://example.com/a%28b%29)."));
+    assert!(text.contains("3. Three\n4. Four"));
+    assert!(text.contains("| A\\|B | 12 |"));
+    assert!(text.contains("````rust\nfn main()"));
+    assert!(text.contains("Local illustration"));
+    for forbidden in ["javascript:", "PrivateInput", "HiddenTitle", "data:,"] {
+        assert!(!text.contains(forbidden));
     }
     assert_temp_root_empty(temp_root)?;
     Ok(())

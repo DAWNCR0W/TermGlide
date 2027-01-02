@@ -108,6 +108,7 @@ pub enum ExternalOutputKind {
     DumpCells,
     DumpDom,
     DumpText,
+    DumpMarkdown,
     DumpLinks,
     DumpAccessibility,
     RenderOnce,
@@ -124,6 +125,7 @@ impl fmt::Display for ExternalOutputKind {
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
             Self::DumpText => "visible text dump",
+            Self::DumpMarkdown => "Markdown dump",
             Self::DumpLinks => "web links",
             Self::DumpAccessibility => "accessibility tree dump",
             Self::RenderOnce => "one-shot render",
@@ -170,6 +172,8 @@ pub enum ExternalError {
     DomOutputLimit { actual: usize, maximum: usize },
     #[error("visible page text exceeds the output limit of {maximum} bytes")]
     TextOutputLimit { maximum: usize },
+    #[error("Markdown exceeds the document complexity or output limit ({maximum} bytes)")]
+    MarkdownLimit { maximum: usize },
     #[error("could not read the visible page text")]
     MissingText,
     #[error("external Chrome accessibility tree was not captured for this output")]
@@ -447,6 +451,9 @@ async fn render_connected_session(
         }
         ExternalOutputKind::DumpLinks => {
             rendered.links = Some(crate::links::Links::extract(&mut page).await?);
+        }
+        ExternalOutputKind::DumpMarkdown => {
+            rendered.text = Some(document::markdown(&mut page, request.limits.max_bytes).await?);
         }
         ExternalOutputKind::DumpDom => {
             let root_node_id = page.dom_get_document().await?;

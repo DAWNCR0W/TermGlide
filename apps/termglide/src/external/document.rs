@@ -129,6 +129,22 @@ pub(super) async fn inspect(
     Ok(info)
 }
 
+pub(super) async fn markdown(
+    page: &mut CdpTargetSession<'_>,
+    maximum: usize,
+) -> Result<String, ExternalError> {
+    let maximum = maximum.min(1024 * 1024);
+    let value = crate::isolated::call(page, include_str!("markdown.js"), json!(maximum)).await?;
+    if value["clipped"]
+        .as_bool()
+        .ok_or(ExternalError::MissingText)?
+    {
+        return Err(ExternalError::MarkdownLimit { maximum });
+    }
+    let text = value["text"].as_str().ok_or(ExternalError::MissingText)?;
+    super::bounded_text(text, false, maximum, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -205,6 +205,8 @@ enum DumpFormat {
     Dom,
     /// Visible page text without markup
     Text,
+    /// Rendered headings, paragraphs, lists, links, code and tables
+    Markdown,
     /// Visible HTTP(S) links as JSON in document order
     Links,
     /// Plain text of the terminal cells
@@ -349,6 +351,7 @@ impl AppError {
                 | external::ExternalError::SnapshotDimensions
                 | external::ExternalError::SnapshotQuota { .. }
                 | external::ExternalError::DomOutputLimit { .. }
+                | external::ExternalError::MarkdownLimit { .. }
                 | external::ExternalError::TextOutputLimit { .. },
             ) => 2,
             Self::External(external::ExternalError::SelectorTimeout { .. }) => {
@@ -864,6 +867,10 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             ..
         }) => external::ExternalOutputKind::DumpText,
         Some(Command::Dump {
+            format: DumpFormat::Markdown,
+            ..
+        }) => external::ExternalOutputKind::DumpMarkdown,
+        Some(Command::Dump {
             format: DumpFormat::Links,
             ..
         }) => external::ExternalOutputKind::DumpLinks,
@@ -920,7 +927,7 @@ fn dispatch_external_output(
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
             DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
-            DumpFormat::Text => write_text(),
+            DumpFormat::Text | DumpFormat::Markdown => write_text(),
             DumpFormat::Links => write_json_stdout(&page.links, maximum),
             DumpFormat::Accessibility => {
                 let tree = page
