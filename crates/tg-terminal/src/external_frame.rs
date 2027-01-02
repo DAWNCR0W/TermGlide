@@ -636,37 +636,72 @@ pub fn decode_external_frame_png_bytes_controlled(
 ) -> Result<RgbaSurface, ExternalFrameError> {
     let (mut reader, decoded_capacity) = checked_reader(png_bytes, decode_limits, control)?;
     let (width, height) = (reader.info().width, reader.info().height);
-    let mut decoded = zeroed_bytes(decoded_capacity)?;
-    let output = reader.next_frame(&mut decoded)?;
-    control.checkpoint()?;
-
-    if output.width != width || output.height != height {
-        return Err(ExternalFrameError::DecodedDimensionMismatch {
-            expected_width: width,
-            expected_height: height,
-            actual_width: output.width,
-            actual_height: output.height,
-        });
-    }
-    let channels = output_channels(output.color_type, output.bit_depth)?;
+    let (color, depth) = reader.output_color_type();
+    let channels = output_channels(color, depth)?;
     let pixel_count = checked_pixel_count(width, height)?;
-    let expected_bytes = pixel_count
+    let expected = pixel_count
         .checked_mul(channels)
         .ok_or(ExternalFrameError::DecodedByteOverflow)?;
-    let actual_bytes = output.buffer_size();
-    if actual_bytes != expected_bytes || actual_bytes != decoded_capacity {
+    if expected != decoded_capacity {
         return Err(ExternalFrameError::DecodedByteCountMismatch {
-            expected: expected_bytes,
-            actual: actual_bytes,
+            expected,
+            actual: decoded_capacity,
         });
     }
-    decoded.truncate(actual_bytes);
-
-    // `next_frame` validates image data; `finish` additionally consumes IEND and all remaining
-    // chunks so a corrupt trailing CRC cannot become an accepted screenshot.
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(pixel_count)
+        .map_err(|_| ExternalFrameError::Allocation {
+            requested: pixel_count,
+        })?;
+    if reader.info().interlaced {
+        // The png decoder assembles Adam7 passes in their final positions.
+        let mut decoded = zeroed_bytes(decoded_capacity)?;
+        let output = reader.next_frame(&mut decoded)?;
+        if output.width != width || output.height != height {
+            return Err(ExternalFrameError::DecodedDimensionMismatch {
+                expected_width: width,
+                expected_height: height,
+                actual_width: output.width,
+                actual_height: output.height,
+            });
+        }
+        if output.buffer_size() != expected {
+            return Err(ExternalFrameError::DecodedByteCountMismatch {
+                expected,
+                actual: output.buffer_size(),
+            });
+        }
+        extend_pixels(&mut pixels, &decoded, channels, control)?;
+    } else {
+        // Chrome delivers non-interlaced images. Convert one decoded row at
+        // a time directly into the destination, avoiding a second full frame.
+        let stride = expected / height as usize;
+        while let Some(row) = reader.next_row()? {
+            let bytes = row.data();
+            if bytes.len() != stride || pixels.len() >= pixel_count {
+                return Err(ExternalFrameError::DecodedByteCountMismatch {
+                    expected,
+                    actual: pixels
+                        .len()
+                        .saturating_mul(channels)
+                        .saturating_add(bytes.len()),
+                });
+            }
+            extend_pixels(&mut pixels, bytes, channels, control)?;
+        }
+    }
+    // Never publish a surface until the complete stream, including IEND
+    // and its checksum, has passed validation.
     reader.finish()?;
     control.checkpoint()?;
-    rgba_surface_from_decoded(&decoded, width, height, channels, pixel_count, control)
+    if pixels.len() != pixel_count {
+        return Err(ExternalFrameError::DecodedByteCountMismatch {
+            expected,
+            actual: pixels.len().saturating_mul(channels),
+        });
+    }
+    RgbaSurface::new(width, height, pixels).map_err(ExternalFrameError::from)
 }
 
 /// Decodes the base64 payload returned by Chrome `Page.captureScreenshot` into an RGBA surface.
@@ -916,26 +951,18 @@ fn zeroed_bytes(length: usize) -> Result<Vec<u8>, ExternalFrameError> {
     Ok(bytes)
 }
 
-fn rgba_surface_from_decoded(
+fn extend_pixels(
+    pixels: &mut Vec<Rgba>,
     decoded: &[u8],
-    width: u32,
-    height: u32,
     channels: usize,
-    pixel_count: usize,
     control: &TerminalTransactionControl<'_>,
-) -> Result<RgbaSurface, ExternalFrameError> {
-    if channels == 0 {
+) -> Result<(), ExternalFrameError> {
+    if !(1..=4).contains(&channels) {
         return Err(ExternalFrameError::DecodedByteCountMismatch {
             expected: 0,
             actual: decoded.len(),
         });
     }
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(pixel_count)
-        .map_err(|_| ExternalFrameError::Allocation {
-            requested: pixel_count,
-        })?;
     // The decoder already checked the exact byte count. Dispatch on the
     // channel count once per batch so RGB and RGBA loops have fixed strides.
     for batch in decoded.chunks(PIXEL_CHECKPOINT_INTERVAL * channels) {
@@ -959,22 +986,15 @@ fn rgba_surface_from_decoded(
                 blue: gray,
                 alpha: u8::MAX,
             })),
-            2 => pixels.extend(batch.chunks_exact(2).map(|p| Rgba {
+            _ => pixels.extend(batch.chunks_exact(2).map(|p| Rgba {
                 red: p[0],
                 green: p[0],
                 blue: p[0],
                 alpha: p[1],
             })),
-            _ => {
-                return Err(ExternalFrameError::DecodedByteCountMismatch {
-                    expected: pixel_count.saturating_mul(channels),
-                    actual: decoded.len(),
-                });
-            }
         }
     }
-    control.checkpoint()?;
-    RgbaSurface::new(width, height, pixels).map_err(ExternalFrameError::from)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1187,6 +1207,81 @@ mod tests {
         let ansi = std::str::from_utf8(output.output())?;
         assert!(ansi.contains("\x1b[0;39;48;5;24m"));
         assert!(!ansi.contains("48;2;18;52;86"));
+        Ok(())
+    }
+
+    #[test]
+    fn row_decode_preserves_channel_order_and_grayscale_alpha() -> Result<(), Box<dyn Error>> {
+        let cancel = Cancellation::new();
+        let clock = VirtualClock::new(SystemTime::UNIX_EPOCH);
+        let control = control(&cancel, &clock);
+        for (color, input, expected) in [
+            (
+                png::ColorType::Grayscale,
+                vec![15, 90],
+                [[15, 15, 15, 255], [90, 90, 90, 255]],
+            ),
+            (
+                png::ColorType::GrayscaleAlpha,
+                vec![15, 9, 90, 11],
+                [[15, 15, 15, 9], [90, 90, 90, 11]],
+            ),
+            (
+                png::ColorType::Rgb,
+                vec![1, 2, 3, 4, 5, 6],
+                [[1, 2, 3, 255], [4, 5, 6, 255]],
+            ),
+            (
+                png::ColorType::Rgba,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                [[1, 2, 3, 4], [5, 6, 7, 8]],
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 1, 2);
+                encoder.set_color(color);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.write_header()?.write_image_data(&input)?;
+            }
+            let decoded = decode_external_frame_png_bytes_controlled(&bytes, limits(), &control)?;
+            let actual: Vec<_> = decoded
+                .pixels()
+                .iter()
+                .map(|p| [p.red, p.green, p.blue, p.alpha])
+                .collect();
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interlaced_png_assembles_pixels_in_display_order() -> Result<(), Box<dyn Error>> {
+        // A 2x2 RGB Adam7 fixture. Passes 1, 6 and 7 carry red, green,
+        // then blue and white respectively.
+        let payload = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAGK06rlAAAAD0lEQVR4nGP4zwAEEAIIACDuBfv1K+nKAAAAAElFTkSuQmCC";
+        let cancel = Cancellation::new();
+        let clock = VirtualClock::new(SystemTime::UNIX_EPOCH);
+        let control = control(&cancel, &clock);
+        let decoded = decode_external_frame_png_base64_controlled(payload, limits(), &control)?;
+        let actual: Vec<_> = decoded
+            .pixels()
+            .iter()
+            .map(|p| [p.red, p.green, p.blue, p.alpha])
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 255, 255]
+            ]
+        );
+        assert_eq!(
+            validated_external_png(payload, limits(), &control)?,
+            BASE64.decode(payload)?
+        );
         Ok(())
     }
 
