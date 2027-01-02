@@ -29,6 +29,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 mod controls;
+mod find;
 mod help;
 mod hints;
 mod live;
@@ -48,6 +49,11 @@ use crate::interactive::{
 };
 
 const ABOUT_BLANK: &str = "about:blank";
+
+trait PageOverlay {
+    fn cells(&self, surface: &mut Surface, mono: bool) -> Result<(), tg_terminal::SurfaceError>;
+    fn pixels(&self, surface: &mut tg_terminal::RgbaSurface, columns: u16, rows: u16);
+}
 
 /// Preferences for a live terminal. The reusable host API uses the product defaults.
 pub struct InteractiveOptions {
@@ -413,7 +419,7 @@ impl ExternalInteractiveFrameAdapter {
         screenshot: &str,
         control: &TerminalTransactionControl<'_>,
         text: Option<&TextLayer>,
-        hints: Option<&hints::Hints>,
+        overlay: Option<&dyn PageOverlay>,
     ) -> Result<ExternalFrameSequenceOutput, ExternalInteractiveError> {
         self.issued_generation = self.issued_generation.max(generation);
         let output = self.sequence.push_png_base64_with_overlay_controlled(
@@ -433,8 +439,8 @@ impl ExternalInteractiveFrameAdapter {
                 if let Some(layer) = text {
                     layer.overlay(surface)?;
                 }
-                if let Some(hints) = hints {
-                    hints.cells(
+                if let Some(layer) = overlay {
+                    layer.cells(
                         surface,
                         self.capabilities.color == tg_terminal::ColorLevel::Monochrome,
                     )?;
@@ -534,6 +540,7 @@ struct ExternalInteractiveState {
     native: Option<BandRenderer>,
     custom_viewport: bool,
     hints: Option<hints::Hints>,
+    find: Option<find::Find>,
     pacing: live::Pacing,
     last_png: Option<String>,
     clear_image: bool,
@@ -669,6 +676,7 @@ impl ExternalInteractiveState {
             default_density: layout_density,
             screen_rows: request.terminal_rows,
             hints: None,
+            find: None,
             pacing: live::Pacing::new(options.max_fps)?,
             last_png: None,
             clear_image: true,
@@ -801,6 +809,7 @@ struct RunningExternalEngine {
     cdp: CdpSession,
     target_session_id: String,
     feed: live::Feed,
+    world: crate::isolated::MeasurementWorld,
 }
 
 /// Runs one testable external-Chrome interaction loop over a caller-owned event stream and writer.
@@ -1026,7 +1035,8 @@ where
         let visible = focused
             && state.shows_page()
             && state.controls.address.is_none()
-            && state.hints.is_none();
+            && state.hints.is_none()
+            && state.find.is_none();
         let engine = running
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
@@ -1065,6 +1075,11 @@ where
                         }
                     }
                     Ok(event)=>{
+                        if event.method == "Page.frameNavigated" &&
+                            event.session_id.as_ref()==Some(&engine.target_session_id) &&
+                            event.params["frame"].get("parentId").is_none() {
+                            engine.world.reset();
+                        }
                         if state.metadata(&event,&engine.target_session_id) {
                             action=state.sync_tabs(engine,cancellation,&clock).await?;
                         } else if matches!(event.method.as_str(),"Target.targetInfoChanged"|"Page.frameNavigated") {
@@ -1150,6 +1165,14 @@ where
                     engine.stop_feed().await?;
                 }
                 apply_resize(running, state, columns, rows, cancellation, &clock).await?;
+                if let Some(find) = &mut state.find
+                    && find.result.is_some()
+                    && let Some(engine) = running.as_mut()
+                {
+                    let mut page = engine.cdp.session(engine.target_session_id.clone())?;
+                    find.seek(&mut page, 0).await?;
+                    state.last_png = None;
+                }
                 action = Action::Render;
             }
             Some(InteractiveEvent::Unsupported(_)) if live_terminal => continue,
@@ -1239,6 +1262,7 @@ async fn open_running_engine(
         cdp,
         target_session_id,
         feed: live::Feed::default(),
+        world: crate::isolated::MeasurementWorld::default(),
     })
 }
 
@@ -1274,6 +1298,7 @@ async fn configure_target(
         }
     }
     state.hints = None;
+    state.find = None;
     state.tabs.bind(id, session.clone());
     tabs::discover(cdp).await?;
     Ok(session)
@@ -1386,13 +1411,22 @@ where
             }
             let text = if state.hybrid && state.native.is_none() {
                 let mut page = running.cdp.session(running.target_session_id.clone())?;
-                TextLayer::capture(&mut page).await.ok()
+                TextLayer::capture(&mut page, &mut running.world).await.ok()
             } else {
                 None
             };
             (data, text)
         };
     let control = TerminalTransactionControl::new(cancellation, clock, None);
+    let overlay: Option<&dyn PageOverlay> = if let Some(hints) = &state.hints {
+        Some(hints)
+    } else {
+        state
+            .find
+            .as_ref()
+            .and_then(|find| find.result.as_ref())
+            .map(|result| result as &dyn PageOverlay)
+    };
     let changed = if let Some(native) = &mut state.native {
         let rows = page_rows(state.rows);
         let decoded = tg_terminal::decode_external_frame_png_base64_controlled(
@@ -1402,8 +1436,8 @@ where
         )?;
         let mut surface = crate::graphics::fit(decoded, PixelSize::terminal(state.columns, rows))
             .map_err(ExternalFrameError::Projection)?;
-        if let Some(hints) = &state.hints {
-            hints.pixels(&mut surface, state.columns, rows);
+        if let Some(layer) = overlay {
+            layer.pixels(&mut surface, state.columns, rows);
         }
         let out = native
             .render(&surface, state.columns, rows, state.frame.max_ansi_bytes)
@@ -1416,13 +1450,10 @@ where
             .issued_generation
             .checked_add(1)
             .ok_or(ExternalInteractiveError::CounterExhausted)?;
-        let frame = state.frame.project_with_text(
-            generation,
-            &data,
-            &control,
-            text.as_ref(),
-            state.hints.as_ref(),
-        )?;
+        let frame =
+            state
+                .frame
+                .project_with_text(generation, &data, &control, text.as_ref(), overlay)?;
         writer.write_all(frame.output())?;
         !frame.is_identical()
     };

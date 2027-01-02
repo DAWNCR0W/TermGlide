@@ -21,6 +21,7 @@ pub(super) enum Command {
     Reader,
     Links,
     Hints,
+    Find,
     Demo,
     Back,
     Forward,
@@ -269,6 +270,7 @@ impl Palette {
             ),
             (Address, "Open address", "Ctrl+L", "주소 검색"),
             (Reader, "Read page", "F2", "읽기 본문"),
+            (Find, "Find on page", "Ctrl+F", "페이지 찾기 검색"),
             (Links, "Browse links", "F3", "링크"),
             (
                 Hints,

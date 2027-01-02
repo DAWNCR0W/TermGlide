@@ -133,6 +133,9 @@ impl ExternalInteractiveState {
         if let Some(bar) = &controls.address {
             return bar.draw(out, self.rows, self.columns);
         }
+        if let Some(find) = &self.find {
+            return find.draw(out, self.rows, self.columns);
+        }
         let text = if let Some(hints) = &self.hints {
             hints.status()
         } else if let Some(notice) = controls.notice {
@@ -169,7 +172,9 @@ fn page_status(url: &Url, columns: u16) -> String {
         25..=39 => " g URL  r Read  ? Help  ^C Quit ",
         40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
         75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
-        _ => " g URL  r Read  f Links  h Hints  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
+        _ => {
+            " g URL  r Read  f Links  h Hints  ^F Find  [ ] History  ^K Menu  ? Help  Ctrl-C Quit "
+        }
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
@@ -265,7 +270,11 @@ pub(super) async fn handle_input(
             return Ok(Action::Ignore);
         }
         return Ok(
-            if state.controls.address.is_none() && state.shows_page() && state.hints.is_none() {
+            if state.controls.address.is_none()
+                && state.shows_page()
+                && state.hints.is_none()
+                && state.find.is_none()
+            {
                 Action::Forward
             } else {
                 Action::Ignore
@@ -273,8 +282,13 @@ pub(super) async fn handle_input(
         );
     }
     let was_page = state.shows_page();
-    let had_hints = state.hints.is_some();
-    let hint_action = if had_hints {
+    let had_overlay = state.hints.is_some() || state.find.is_some();
+    let local_action = if state.find.is_some() {
+        let engine = running
+            .as_mut()
+            .ok_or(ExternalInteractiveError::StateUnavailable)?;
+        state.find_input(engine, input).await?
+    } else if state.hints.is_some() {
         let engine = running
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
@@ -282,7 +296,7 @@ pub(super) async fn handle_input(
     } else {
         None
     };
-    let action = if let Some(action) = hint_action {
+    let action = if let Some(action) = local_action {
         action
     } else if let Some(action) =
         super::tabs::route(running, state, input, cancellation, clock).await?
@@ -294,8 +308,9 @@ pub(super) async fn handle_input(
     } else {
         route_input(running, state, input, cancellation, clock).await?
     };
-    let action = if had_hints
+    let action = if had_overlay
         && state.hints.is_none()
+        && state.find.is_none()
         && matches!(action, Action::Ignore | Action::Controls)
     {
         Action::Render
@@ -381,6 +396,16 @@ async fn route_input(
             _ => state.controls.notice = Some("Could not refresh reader"),
         }
         return Ok(Action::Render);
+    }
+    if matches!(input, InputEvent::Key { code:KeyCode::Character('f' | 'F'), modifiers,kind:KeyEventKind::Press,.. } if *modifiers == Modifiers::CONTROL)
+    {
+        if let View::Reader(reader) = &mut state.controls.view {
+            reader.start_search();
+            return Ok(Action::Render);
+        }
+        if state.shows_page() {
+            return Ok(state.start_find());
+        }
     }
     // Leave printable keys to the active panel (including its search field),
     // while keeping terminal-level navigation available from every panel.

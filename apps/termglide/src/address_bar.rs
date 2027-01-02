@@ -48,6 +48,22 @@ impl AddressBar {
         }
     }
 
+    pub(crate) fn edit_limited(&mut self, input: &InputEvent, max_bytes: usize) -> Edit {
+        let extra = match input {
+            InputEvent::Paste(text) => text.len(),
+            InputEvent::Key {
+                code: KeyCode::Character(ch),
+                modifiers,
+                ..
+            } if !modifiers.contains(Modifiers::CONTROL) => ch.len_utf8(),
+            _ => 0,
+        };
+        if self.text.len() - self.insertion().len() + extra > max_bytes {
+            return Edit::None;
+        }
+        self.edit(input)
+    }
+
     pub(crate) fn edit(&mut self, input: &InputEvent) -> Edit {
         let (code, modifiers, kind) = match input {
             InputEvent::Paste(text) => return self.paste(text),
@@ -167,6 +183,16 @@ impl AddressBar {
         rows: u16,
         columns: u16,
     ) -> io::Result<()> {
+        self.draw_prompt(writer, rows, columns, PREFIX)
+    }
+
+    pub(crate) fn draw_prompt(
+        &self,
+        writer: &mut (impl Write + ?Sized),
+        rows: u16,
+        columns: u16,
+        label: &str,
+    ) -> io::Result<()> {
         if rows == 0 || columns == 0 {
             return Ok(());
         }
@@ -174,8 +200,8 @@ impl AddressBar {
         let (before, after) = self.text.split_at(self.cursor);
         let current = after.graphemes(true).next().unwrap_or("");
         let cursor_width = current.width().max(1);
-        let prefix = if columns >= PREFIX.len() + cursor_width {
-            PREFIX
+        let prefix = if columns >= label.len() + cursor_width {
+            label
         } else if columns >= 2 + cursor_width {
             "> "
         } else {

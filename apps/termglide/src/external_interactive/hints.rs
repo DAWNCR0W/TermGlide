@@ -373,6 +373,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external_interactive::PageOverlay;
     use std::collections::HashSet;
     use tg_terminal::{Cell, Rgba, RgbaSurface, Surface, SurfaceError};
 

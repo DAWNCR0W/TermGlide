@@ -429,6 +429,7 @@ impl State {
         if index >= self.tabs.entries.len() {
             return Ok(Action::Ignore);
         }
+        self.find = None;
         engine.stop_feed().await?;
         let old = self.tabs.active;
         let changed = old != index || !save;
@@ -549,6 +550,7 @@ impl State {
         if self.tabs.entries.len() == 1 {
             return Ok(Action::Quit);
         }
+        self.find = None;
         engine.stop_feed().await?;
         let old = self.tabs.active;
         let id = self.tabs.entries[old]
@@ -608,6 +610,22 @@ fn key_command(input: &InputEvent) -> Option<Command> {
     None
 }
 
+fn toggle_palette(input: &InputEvent) -> bool {
+    matches!(input,InputEvent::Key{code:KeyCode::Character('k'|'K'),modifiers,kind:KeyEventKind::Press,..} if modifiers.contains(Modifiers::CONTROL))
+        || matches!(
+            input,
+            InputEvent::Key {
+                code: KeyCode::Function(4),
+                kind: KeyEventKind::Press,
+                ..
+            }
+        )
+}
+
+pub(super) fn is_shortcut(input: &InputEvent) -> bool {
+    key_command(input).is_some() || toggle_palette(input)
+}
+
 pub(super) async fn route(
     running: &mut Option<Engine>,
     state: &mut State,
@@ -616,16 +634,7 @@ pub(super) async fn route(
     clock: &SystemClock,
 ) -> Result<Option<Action>, Error> {
     let rows = page_rows(state.rows);
-    let toggle = matches!(input,InputEvent::Key{code:KeyCode::Character('k'|'K'),modifiers,kind:KeyEventKind::Press,..} if modifiers.contains(Modifiers::CONTROL))
-        || matches!(
-            input,
-            InputEvent::Key {
-                code: KeyCode::Function(4),
-                kind: KeyEventKind::Press,
-                ..
-            }
-        );
-    if toggle {
+    if toggle_palette(input) {
         state.tabs.palette = if state.palette_visible() {
             None
         } else {
@@ -739,6 +748,10 @@ pub(super) async fn route(
             state.controls.address = None;
             state.open_reader(engine).await;
             Action::Render
+        }
+        Command::Find => {
+            state.controls.view = View::Page;
+            state.start_find()
         }
         Command::Hints => state.open_hints(engine).await?,
         Command::Demo => {

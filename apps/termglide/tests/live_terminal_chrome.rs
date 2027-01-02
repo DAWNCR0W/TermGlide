@@ -75,10 +75,12 @@ impl Session {
         command.args(["--renderer", renderer, "--browser-executable"]);
         command.arg(browser);
         command.args(args);
-        let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
-            .collect::<String>()
-            .replace('+', "%20");
-        command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
+        if !document.is_empty() {
+            let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20");
+            command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env(
@@ -208,6 +210,21 @@ fn kitty_background(frame: &str) -> Result<Option<[u8; 3]>, Box<dyn Error>> {
     let control = TerminalTransactionControl::new(&cancellation, &clock, None);
     let image = decode_external_frame_png_base64_controlled(&png, Default::default(), &control)?;
     Ok(image.pixels().last().map(|p| [p.red, p.green, p.blue]))
+}
+
+#[test]
+fn help_and_command_search_can_run_before_the_browser_exists() -> Result<(), Box<dyn Error>> {
+    let none = std::env::temp_dir().join("termglide-no-such-browser");
+    let mut session = Session::open("hybrid", &none, "", &[])?;
+    session.until(b"URL (Esc)>")?;
+    session.input.write_all(b"draft")?;
+    session.until(b"draft")?;
+    session.input.write_all(b"\x1bOP\x0b")?;
+    session.until(b"Try the offline demo")?;
+    session.input.write_all(b"\x1b")?;
+    session.until(b"draft")?;
+    session.finish()?;
+    Ok(())
 }
 
 #[test]

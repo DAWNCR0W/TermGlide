@@ -77,11 +77,8 @@ pub(crate) struct Links {
 
 impl Links {
     pub(crate) async fn load(target: &mut CdpTargetSession<'_>) -> Result<Option<Self>, CdpError> {
-        let evaluation = target.runtime_evaluate(ANCHORS, true).await?;
-        if evaluation.exception_details.is_some() {
-            return Err(CdpError::InvalidResponse("visible links"));
-        }
-        let entries = evaluation.result["value"]
+        let evaluation = crate::isolated::evaluate(target, ANCHORS, true).await?;
+        let entries = evaluation["value"]
             .as_array()
             .ok_or(CdpError::InvalidResponse("visible links"))?;
         let all = entries

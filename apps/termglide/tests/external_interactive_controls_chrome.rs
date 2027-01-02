@@ -317,3 +317,36 @@ async fn reader_outline_and_keyboard_search_respect_hidden_headings() -> TestRes
     assert!(ansi.matches("Match 2/2").count() >= 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn page_search_wraps_without_sending_keys_or_form_values() -> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <input autofocus value="PrivateText"><p>가까운 <strong>바다</strong> [.*]</p>
+        <p hidden>가까운 바다 [.*]</p>
+        <p>두 번째 가까운 바다 [.*]</p>
+        <p id="log">No keys received</p>
+        <script>
+          document.onkeydown = document.onkeyup = () => document.getElementById("log").textContent="Unexpected local shortcut";
+          document.createRange = () => {throw Error("page override")};
+        </script>"#;
+    let mut events = Vec::from(key(KeyCode::Character('f'), Modifiers::CONTROL));
+    events.push(input(InputEvent::Paste("가까운 바다 [.*]".into())));
+    for code in [KeyCode::Enter, KeyCode::Enter, KeyCode::Down, KeyCode::Up] {
+        events.extend(key(code, Modifiers::empty()));
+    }
+    events.extend(key(KeyCode::Character('f'), Modifiers::CONTROL));
+    events.push(input(InputEvent::Paste("PrivateText".into())));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Escape, Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.matches("Find 1/2").count() >= 2);
+    assert!(ansi.matches("Find 2/2").count() >= 2);
+    assert!(ansi.contains("Find 0/0"));
+    assert!(ansi.contains("No keys received"));
+    assert!(!ansi.contains("Unexpected local shortcut"));
+    Ok(())
+}
