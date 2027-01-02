@@ -93,12 +93,15 @@ cargo build --locked --release -p termglide
 
 | Action | Keys |
 | --- | --- |
-| Search tabs and commands in English or Korean | `Ctrl-K` or `F4` |
+| Search titles, hosts and commands in English or Korean | `Ctrl-K` or `F4` |
 | Create or close a tab | `Ctrl-T`, `Ctrl-W` |
 | Next or previous tab | `Ctrl-N`, `Ctrl-P` or `Ctrl-PageDown`, `Ctrl-PageUp` |
 | Jump to a tab | `Alt-1` through `Alt-9` or click its title |
+| Return to the last viewed tab | `Alt-0` |
+| Move the current tab left or right | `Ctrl-Shift-PageUp` or `Ctrl-Shift-PageDown` |
+| Open another copy of the URL | `Ctrl-K`, type `duplicate`, then `Enter` |
 | Open the selected link or address in a new tab | `Alt-Enter` |
-| Reopen the most recently closed URL | `Alt-U` |
+| Reopen the most recently closed URL | `Alt-U`, or `Ctrl-Shift-T` if the terminal reports Shift |
 
 The default start prompt runs before Chrome launches. Use `--tab URL` up to 15 times
 alongside the primary address. Each extra tab loads on first selection. A session can
@@ -180,7 +183,8 @@ units or 2,000 matches. Search skips typed form values and editable content.
 
 Try `h` on a page with links, buttons or text fields. Type the one or two letters next to
 the control you want. You can also use `Tab` or `Shift-Tab` to select a label, then `Enter`
-to click or `Alt-Enter` to open a web link in a new tab. Use `Backspace` to clear a prefix
+to click or `Alt-Enter` to open a web link in a new tab. The status bar previews
+the selected control's name and the link's origin when there is space. Use `Backspace` to clear a prefix
 and `Esc` to cancel. Use `F6` while typing in a form.
 
 Hints mark up to 200 visible controls in the main document. They stay on a still image

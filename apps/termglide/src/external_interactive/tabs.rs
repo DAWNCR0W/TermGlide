@@ -696,11 +696,14 @@ pub(super) async fn route(
                     }
                 }
             }
-            Some(Palette::new(
-                &state.tabs.titles(),
-                state.tabs.active,
-                !state.tabs.closed.is_empty(),
-            ))
+            Some(
+                Palette::new(
+                    &state.tabs.titles(),
+                    state.tabs.active,
+                    !state.tabs.closed.is_empty(),
+                )
+                .with_hosts(state.tabs.entries.iter().map(|tab| tab.url.host_str())),
+            )
         };
         return Ok(Some(Action::Render));
     }

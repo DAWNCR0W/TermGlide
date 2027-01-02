@@ -11,6 +11,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Toggle between recent tabs with `Alt-0`, reorder tabs with `Ctrl-Shift-PageUp/Down`,
+  and use the command palette to duplicate a URL or search by host.
 - Save a viewport or full-page PNG, dump Markdown or links, and use CSS selectors
   to wait for dynamic content or extract a single visible region.
 - Inspect the loaded page's title, HTTP status and dimensions without taking a screenshot.

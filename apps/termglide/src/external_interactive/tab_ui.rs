@@ -36,7 +36,7 @@ pub(super) enum Command {
     Quit,
 }
 
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let text = &text[..text.floor_char_boundary(1024)];
     text.chars()
         .filter(|c| {
@@ -52,7 +52,7 @@ fn clean(text: &str) -> String {
         .join(" ")
 }
 
-fn fit(text: &str, width: usize) -> String {
+pub(super) fn fit(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
@@ -317,6 +317,18 @@ impl Palette {
         }
     }
 
+    pub(super) fn with_hosts<'a>(mut self, hosts: impl Iterator<Item = Option<&'a str>>) -> Self {
+        for (item, host) in self.items.iter_mut().zip(hosts) {
+            if let Some(host) = host
+                && matches!(item.command, Command::Switch(_))
+            {
+                item.search.push(' ');
+                item.search.push_str(&host.to_ascii_lowercase());
+            }
+        }
+        self
+    }
+
     fn filter(&mut self) {
         let query = clean(self.query.text()).to_lowercase();
         self.visible.clear();
@@ -544,6 +556,17 @@ mod tests {
         assert!(out.starts_with(b"\x1b[24;1H"));
         assert!(out.ends_with(b"[+]\x1b[0m"));
         Ok(())
+    }
+
+    #[test]
+    fn search_can_use_a_host_absent_from_the_tab_title() {
+        let mut palette = Palette::new(&["Inbox".into(), "Docs".into()], 0, false)
+            .with_hosts([Some("example.org"), Some("guides.test")].into_iter());
+        palette.input(&InputEvent::Paste("guides.test".to_owned()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Switch(1))
+        ));
     }
 
     #[test]

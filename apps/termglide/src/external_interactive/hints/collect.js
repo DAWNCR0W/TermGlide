@@ -31,6 +31,13 @@
     const href = el => el instanceof HTMLAnchorElement ? el.href : '';
     const webLink = el => el instanceof HTMLAnchorElement && el.href.length <= 8192 &&
         ['http:', 'https:'].includes(el.protocol) && !el.username && !el.password;
+    function describe(el) {
+        const name = el.getAttribute('aria-label') || el.getAttribute('title');
+        const editable = 'input,textarea,select,[contenteditable],[role=textbox]';
+        const canReadText = el.matches('button,a,summary,[role=button],[role=link]') &&
+            !el.isContentEditable && !el.matches(editable) && !el.querySelector(editable);
+        return (name || (canReadText && el.innerText) || el.localName).trim().slice(0,96).toWellFormed();
+    }
     const hit = (el,x,y) => {
         const node = document.elementFromPoint(x,y);
         return node && (node === el || (el.contains(node) && node.closest(selector) === el));
@@ -58,7 +65,10 @@
     }
     hits.sort((a,b) => a.y-b.y || a.x-b.x);
     return {
-        positions: hits.map(item => [item.left/width, item.y/height, item.right/width]),
+        positions: hits.map(item => [
+            item.left/width, item.y/height, item.right/width,
+            describe(item.el), webLink(item.el) ? item.el.origin : null
+        ]),
         resolve(index) {
             const item = hits[index];
             if (!item || width !== innerWidth || height !== innerHeight) return null;

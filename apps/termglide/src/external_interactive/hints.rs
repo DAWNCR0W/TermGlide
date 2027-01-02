@@ -23,6 +23,8 @@ struct Mark {
     x: u16,
     y: u16,
     code: String,
+    description: String,
+    origin: Option<String>,
 }
 
 pub(super) struct Hints {
@@ -93,7 +95,25 @@ fn layout(positions: &[Value], columns: u16, rows: u16) -> Vec<Mark> {
             code.push(LETTERS[marks.len() / LETTERS.len()] as char);
         }
         code.push(LETTERS[marks.len() % LETTERS.len()] as char);
-        marks.push(Mark { index, x, y, code });
+        let description = super::tab_ui::clean(pair[3].as_str().unwrap_or_default());
+        let origin = pair[4]
+            .as_str()
+            .filter(|s| s.len() <= 512)
+            .and_then(|s| Url::parse(s).ok())
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .map(|url| url.origin().ascii_serialization());
+        marks.push(Mark {
+            index,
+            x,
+            y,
+            code,
+            description,
+            origin,
+        });
     }
     marks
 }
@@ -150,12 +170,27 @@ impl Hints {
             .is_none_or(|key| mark.code.as_bytes().first() == Some(&key))
     }
 
-    pub(super) fn status(&self) -> String {
+    pub(super) fn status(&self, columns: u16) -> String {
         if let Some(mark) = self.selected.and_then(|n| self.marks.get(n)) {
-            format!(
-                " Hints  {}  Enter Click  Alt-Enter New tab  Tab Next  Esc Cancel ",
-                mark.code
-            )
+            let suffix = if mark.origin.is_some() && columns >= 80 {
+                "  Enter Click  Alt-Enter New tab  Esc"
+            } else {
+                "  Enter Click  Esc"
+            };
+            let mut line = format!(" Hints  {}  ", mark.code);
+            let room = usize::from(columns).saturating_sub(suffix.len());
+            if let Some(origin) = &mark.origin
+                && line.len() + origin.len() + 2 <= room
+            {
+                line.push_str(origin);
+                line.push_str("  ");
+            }
+            line.push_str(&super::tab_ui::fit(
+                &mark.description,
+                room.saturating_sub(line.len()),
+            ));
+            line.push_str(suffix);
+            line
         } else {
             let key = self.prefix.map_or_else(
                 || self.marks.len().to_string(),
@@ -409,6 +444,8 @@ mod tests {
                         x: 0,
                         y: 0,
                         code: format!("{}{}", first as char, second as char),
+                        description: String::new(),
+                        origin: None,
                     };
                     let width = cell_width * 4;
                     let mut image = RgbaSurface::new(
@@ -423,6 +460,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn preview_uses_a_complete_origin_and_cleans_untrusted_descriptions() {
+        let mut hints = session(layout(
+            &[json!([
+                0.1,
+                0.2,
+                0.4,
+                "다음\u{202e}\x1b[2J",
+                "https://example.org/private?value=3"
+            ])],
+            80,
+            24,
+        ));
+        hints.selected = Some(0);
+        let status = hints.status(110);
+        assert!(status.contains("https://example.org"));
+        assert!(status.contains("다음"));
+        assert!(!status.contains("private"));
+        assert!(!status.contains(['\x1b', '\u{202e}']));
+        assert!(!hints.status(35).contains("https://"));
     }
 
     #[test]

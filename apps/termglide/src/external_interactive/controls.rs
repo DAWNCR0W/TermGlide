@@ -181,7 +181,7 @@ impl ExternalInteractiveState {
             return find.draw(out, self.rows, self.columns);
         }
         let text = if let Some(hints) = &self.hints {
-            hints.status()
+            hints.status(self.columns)
         } else if let Some(notice) = controls.notice {
             format!(" {notice}   g URL   ? Help   Ctrl-C Quit ")
         } else {
