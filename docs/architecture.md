@@ -50,6 +50,12 @@ The foreground renderer keeps only the newest unpainted frame. If the stream pau
 after a burst, a deadline presents that frame. New input can bypass the deadline.
 No pacing timer is armed on an idle stream.
 
+The initial graphical view waits for DOM readiness for up to 350 ms after the
+navigation response. It can show text while images are still loading. The terminal
+input adapter detects a quit request during startup, navigation and other protocol
+waits. It keeps an ordered queue of at most 128 input events. Cancellation stops the
+pending operation before the session releases graphics and closes the browser.
+
 - **Hybrid** measures visible text in Chrome, overlays printable graphemes on the projected
   cells, reduces colors for the terminal and sends only changed cell runs. The text layer
   avoids editable content and falls back to graphics when runs collide or do not fit.

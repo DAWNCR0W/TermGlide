@@ -21,6 +21,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Show readable page content while slow resources are loading. Respond to `Ctrl-C`
+  during browser startup and navigation, including an unanswered HTTP request.
 - Measure terminal text and read page content in an isolated execution context so
   site-specific replacements for DOM methods do not break the renderer.
 - Closing a child tab returns to its live opener. Tab titles update after navigation

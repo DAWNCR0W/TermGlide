@@ -884,7 +884,12 @@ where
     let startup = {
         let cols = state.columns;
         let budget = state.frame.max_ansi_bytes;
-        let opening = open_running_engine(&mut state, &limits, cancellation);
+        let opening = open_running_engine(
+            &mut state,
+            &limits,
+            cancellation,
+            live_terminal && !start_reader,
+        );
         tokio::pin!(opening);
         tokio::select! {
             result=&mut opening=>result,
@@ -1299,6 +1304,7 @@ async fn open_running_engine(
     state: &mut ExternalInteractiveState,
     limits: &ExternalInteractiveLimits,
     cancellation: &Cancellation,
+    progressive: bool,
 ) -> Result<RunningExternalEngine, ExternalInteractiveError> {
     let process = launch_process(state.launch_options.clone(), cancellation.clone()).await?;
     let endpoint = process.endpoint().websocket_url();
@@ -1313,7 +1319,7 @@ async fn open_running_engine(
     cdp.set_auto_dismiss_dialogs(true);
     let configured = tokio::select! {
         _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
-        result=configure_target(&mut cdp,state)=>result,
+        result=configure_target(&mut cdp,state,progressive)=>result,
     };
     let target_session_id = match configured {
         Ok(session_id) => session_id,
@@ -1331,6 +1337,7 @@ async fn open_running_engine(
 async fn configure_target(
     cdp: &mut CdpSession,
     state: &mut ExternalInteractiveState,
+    progressive: bool,
 ) -> Result<String, ExternalInteractiveError> {
     let mut target = cdp.attach_first_page().await?;
     let id = target
@@ -1353,6 +1360,17 @@ async fn configure_target(
         .is_some_and(|message| !message.is_empty())
     {
         state.controls.notice = Some("Could not load page");
+    } else if progressive && navigation.loader_id.is_some() {
+        // A slow image or deferred script must not hold the graphical page
+        // hostage. The live compositor stream supplies all later paints.
+        if let Ok(result) = tokio::time::timeout(
+            Duration::from_millis(350),
+            target.wait_for_event("Page.domContentEventFired"),
+        )
+        .await
+        {
+            result?;
+        }
     } else if navigation.loader_id.is_some() {
         match target.wait_for_load().await {
             Ok(_) | Err(CdpError::Timeout) => {}
@@ -1666,7 +1684,7 @@ async fn recover_if_browser_exited(
     if cancellation.is_cancelled() {
         return Err(ExternalInteractiveError::Cancelled);
     }
-    let rebuilt = open_running_engine(state, limits, cancellation).await?;
+    let rebuilt = open_running_engine(state, limits, cancellation, false).await?;
     state.invalidate_image();
     let control = TerminalTransactionControl::new(cancellation, clock, None);
     if let Err(operation) = state.frame.reset_controlled(&control) {
