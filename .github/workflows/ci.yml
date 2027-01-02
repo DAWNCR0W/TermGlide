@@ -41,8 +41,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check all targets
         run: cargo check --locked --workspace --all-targets
-      - name: Check the Linux Chrome installation
-        if: runner.os == 'Linux'
+      - name: Check the Chrome installation
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
         run: bash .github/scripts/check-chrome.sh
       - name: Test signing and notarization with mock Apple tools
         if: runner.os == 'macOS'
