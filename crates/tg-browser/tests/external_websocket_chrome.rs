@@ -1,5 +1,8 @@
 //! Local Chrome WebSocket coverage through the supervised external-engine and CDP boundaries.
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -429,15 +432,10 @@ async fn run_http_fixture(
     document: String,
     cancellation: &Cancellation,
 ) -> TestResult {
-    loop {
-        tokio::select! {
-            _ = cancellation.cancelled() => return Ok(()),
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                serve_http_connection(stream, &document, cancellation).await?;
-            }
-        }
-    }
+    loopback::serve(listener, cancellation.cancelled(), |stream| {
+        serve_http_connection(stream, &document, cancellation)
+    })
+    .await
 }
 
 async fn serve_http_connection(
@@ -491,6 +489,7 @@ async fn read_http_request(
                     // surfaces as a connection reset, which is not a fixture failure.
                     Ok(Err(error)) if client_gone(&error) => return Ok(None),
                     Ok(Err(error)) => return Err(box_error(error)),
+                    Err(_) if used == 0 => return Ok(None),
                     Err(_) => return Err(test_error("loopback HTTP read timed out")),
                 }
             }

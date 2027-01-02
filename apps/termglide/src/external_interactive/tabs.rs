@@ -37,6 +37,9 @@ struct Tab {
     url: Url,
     title: String,
     id: Option<String>,
+    // A target ID survives index shifts. Never restore a page from an old URL
+    // or pick another tab just because it now occupies the opener's slot.
+    opener: Option<String>,
     session: Option<String>,
     saved: Option<Controls>,
     zoom: Option<super::LayoutDensity>,
@@ -49,6 +52,7 @@ impl Tab {
             url,
             title: String::new(),
             id: None,
+            opener: None,
             session: None,
             saved: None,
             zoom: None,
@@ -143,6 +147,7 @@ impl Tabs {
         // stale session IDs must never cross into the replacement process.
         for tab in &mut self.entries {
             tab.id = None;
+            tab.opener = None;
             tab.session = None;
             tab.frozen = false;
         }
@@ -240,6 +245,14 @@ impl Tabs {
             .iter()
             .position(|tab| tab.id.as_deref() == Some(id))
     }
+
+    // Called only after the closing target has been removed. If the parent
+    // was itself closed or unloaded, prefer the adjacent tab as before.
+    fn after_close(&self, old: usize, opener: Option<&str>) -> usize {
+        opener
+            .and_then(|id| self.id_index(id))
+            .unwrap_or_else(|| old.min(self.entries.len().saturating_sub(1)))
+    }
 }
 
 impl State {
@@ -248,6 +261,55 @@ impl State {
     }
     pub(super) fn shows_page(&self) -> bool {
         !self.palette_visible() && matches!(self.controls.view, View::Page)
+    }
+
+    fn update_tab(&mut self, index: usize, title: &str, raw: &str) {
+        let tab = &mut self.tabs.entries[index];
+        tab.title = title.chars().take(256).collect();
+        if let Some(url) = permitted(raw) {
+            tab.url = url.clone();
+            if index == self.tabs.active {
+                self.target = url;
+            }
+        }
+    }
+
+    // Chromium can send targetInfoChanged before the document sets its
+    // title, and omit the later notification entirely. Sample the browser's
+    // own metadata at navigation boundaries, never on every painted frame.
+    pub(super) async fn refresh_location(
+        &mut self,
+        cdp: &mut CdpSession,
+        session: &str,
+    ) -> Result<(), Error> {
+        let Some(index) = self
+            .tabs
+            .entries
+            .iter()
+            .position(|tab| tab.session.as_deref() == Some(session))
+        else {
+            return Ok(());
+        };
+        let Some(id) = self.tabs.entries[index].id.as_deref() else {
+            return Ok(());
+        };
+        let reply = match cdp
+            .send("Target.getTargetInfo", json!({"targetId":id}))
+            .await
+        {
+            Ok(reply) => reply,
+            Err(CdpError::Protocol(_) | CdpError::Timeout) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let info = &reply.result["targetInfo"];
+        if info["targetId"].as_str() == Some(id) && info["type"] == "page" {
+            self.update_tab(
+                index,
+                info["title"].as_str().unwrap_or_default(),
+                info["url"].as_str().unwrap_or_default(),
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn metadata(&mut self, event: &CdpEvent, session_id: &str) -> bool {
@@ -260,15 +322,11 @@ impl State {
                 .as_str()
                 .and_then(|id| self.tabs.id_index(id))
             {
-                let tab = &mut self.tabs.entries[index];
-                let title = info["title"].as_str().unwrap_or_default();
-                tab.title = title.chars().take(256).collect();
-                if let Some(url) = info["url"].as_str().and_then(permitted) {
-                    tab.url = url.clone();
-                    if index == self.tabs.active {
-                        self.target = url;
-                    }
-                }
+                self.update_tab(
+                    index,
+                    info["title"].as_str().unwrap_or_default(),
+                    info["url"].as_str().unwrap_or_default(),
+                );
             } else if event.method == "Target.targetCreated" {
                 return true;
             }
@@ -297,19 +355,27 @@ impl State {
         cancel: &Cancellation,
         clock: &SystemClock,
     ) -> Result<Action, Error> {
+        let had_hints = self.hints.is_some();
+        self.cancel_hints(engine).await?;
         let pages = engine.cdp.page_targets().await?;
         let active_id = self.tabs.entries[self.tabs.active].id.clone();
+        let opener = self.tabs.entries[self.tabs.active].opener.clone();
         let old_index = self.tabs.active;
         self.tabs.entries.retain(|t| {
             t.id.as_ref()
                 .is_none_or(|id| pages.iter().any(|p| p.target_id == *id))
         });
         let current = active_id.and_then(|id| self.tabs.id_index(&id));
+        // An earlier tab may have disappeared. Restore the active identity
+        // before assigning titles and URLs to the remaining tab indices.
+        self.tabs.active = current.unwrap_or(0);
         let mut added = None;
         for page in pages {
-            if self.tabs.id_index(&page.target_id).is_some()
-                || self.tabs.closing.contains(&page.target_id)
-            {
+            if let Some(index) = self.tabs.id_index(&page.target_id) {
+                self.update_tab(index, &page.title, &page.url);
+                continue;
+            }
+            if self.tabs.closing.contains(&page.target_id) {
                 continue;
             }
             if self.tabs.entries.len() >= LIMIT {
@@ -327,6 +393,7 @@ impl State {
             };
             let mut tab = Tab::pending(url);
             tab.id = Some(page.target_id);
+            tab.opener = page.opener_id;
             tab.title = page.title.chars().take(256).collect();
             added = Some(self.tabs.entries.len());
             self.tabs.entries.push(tab);
@@ -334,14 +401,17 @@ impl State {
         if self.tabs.entries.is_empty() {
             return Ok(Action::Quit);
         }
-        self.tabs.active = current.unwrap_or(0);
         let index = added
             .or(current)
-            .unwrap_or(old_index.min(self.tabs.entries.len() - 1));
+            .unwrap_or_else(|| self.tabs.after_close(old_index, opener.as_deref()));
         // A background page may close itself without changing the tab strip's
         // height. Discard the palette's old index mapping in that case too.
         let dismissed = self.tabs.palette.take().is_some();
-        if !dismissed && current == Some(index) && self.rows == self.tabs.rows(self.screen_rows) {
+        if !had_hints
+            && !dismissed
+            && current == Some(index)
+            && self.rows == self.tabs.rows(self.screen_rows)
+        {
             return Ok(Action::Controls);
         }
         self.select_tab(engine, index, current.is_some(), cancel, clock)
@@ -367,7 +437,6 @@ impl State {
             tab.url = self.target.clone();
             tab.zoom = self.layout_density;
             let next = self.controls.fresh(false);
-            self.controls.consumed = None;
             tab.saved = Some(std::mem::replace(&mut self.controls, next));
         }
         let tab = &mut self.tabs.entries[index];
@@ -465,7 +534,9 @@ impl State {
             return Ok(Action::Controls);
         }
         let next = self.tabs.entries.len();
-        self.tabs.entries.push(Tab::pending(url));
+        let mut tab = Tab::pending(url);
+        tab.opener = self.tabs.entries[self.tabs.active].id.clone();
+        self.tabs.entries.push(tab);
         self.select_tab(engine, next, true, cancel, clock).await
     }
 
@@ -487,8 +558,8 @@ impl State {
         engine.cdp.close_page(&id).await?;
         self.tabs.retire(id);
         self.tabs.remember(self.target.clone());
-        self.tabs.entries.remove(old);
-        let index = old.min(self.tabs.entries.len() - 1);
+        let tab = self.tabs.entries.remove(old);
+        let index = self.tabs.after_close(old, tab.opener.as_deref());
         self.select_tab(engine, index, false, cancel, clock).await
     }
 }
@@ -555,6 +626,18 @@ pub(super) async fn route(
         state.tabs.palette = if state.palette_visible() {
             None
         } else {
+            if let Some(engine) = running.as_mut() {
+                let pages = match engine.cdp.page_targets().await {
+                    Ok(pages) => pages,
+                    Err(CdpError::Timeout | CdpError::Protocol(_)) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                };
+                for page in pages {
+                    if let Some(index) = state.tabs.id_index(&page.target_id) {
+                        state.update_tab(index, &page.title, &page.url);
+                    }
+                }
+            }
             Some(Palette::new(
                 &state.tabs.titles(),
                 state.tabs.active,
@@ -641,7 +724,7 @@ pub(super) async fn route(
         }
         Command::Quit => Action::Quit,
         Command::Address => {
-            state.controls.address = Some(Default::default());
+            state.controls.address = Some(super::location::Location::current(&state.target));
             Action::Controls
         }
         Command::Help => {
@@ -654,6 +737,7 @@ pub(super) async fn route(
             state.open_reader(engine).await;
             Action::Render
         }
+        Command::Hints => state.open_hints(engine).await?,
         Command::Links => {
             state.controls.address = None;
             controls::open_links(engine, state).await?
@@ -694,6 +778,21 @@ pub(super) async fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_an_opener_uses_its_live_id_or_an_adjacent_tab() -> Result<(), Error> {
+        let url = Url::parse("https://example.org")?;
+        let mut tabs = Tabs::new(&url, &[url.to_string(), url.to_string()], false)?;
+        tabs.entries[0].id = Some("one".into());
+        tabs.entries[1].id = Some("two".into());
+        tabs.entries[2].id = Some("three".into());
+        assert_eq!(tabs.after_close(3, Some("two")), 1);
+        tabs.entries.remove(0);
+        assert_eq!(tabs.after_close(2, Some("two")), 0);
+        assert_eq!(tabs.after_close(2, Some("one")), 1);
+        assert_eq!(tabs.after_close(0, None), 0);
+        Ok(())
+    }
 
     #[test]
     fn unload_keeps_only_a_matching_and_reloadable_page_url() {

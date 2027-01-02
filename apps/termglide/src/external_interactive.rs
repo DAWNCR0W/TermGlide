@@ -29,7 +29,9 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 mod controls;
+mod hints;
 mod live;
+mod location;
 mod start;
 mod tab_ui;
 mod tabs;
@@ -398,7 +400,7 @@ impl ExternalInteractiveFrameAdapter {
         if generation > self.issued_generation {
             self.issued_generation = generation;
         }
-        self.project_with_text(generation, screenshot, control, None)
+        self.project_with_text(generation, screenshot, control, None, None)
     }
 
     fn project_with_text(
@@ -407,6 +409,7 @@ impl ExternalInteractiveFrameAdapter {
         screenshot: &str,
         control: &TerminalTransactionControl<'_>,
         text: Option<&TextLayer>,
+        hints: Option<&hints::Hints>,
     ) -> Result<ExternalFrameSequenceOutput, ExternalInteractiveError> {
         self.issued_generation = self.issued_generation.max(generation);
         let output = self.sequence.push_png_base64_with_overlay_controlled(
@@ -422,9 +425,17 @@ impl ExternalInteractiveFrameAdapter {
                 self.sequence_limits,
             ),
             control,
-            |surface| match text {
-                Some(layer) => layer.overlay(surface),
-                None => Ok(()),
+            |surface| {
+                if let Some(layer) = text {
+                    layer.overlay(surface)?;
+                }
+                if let Some(hints) = hints {
+                    hints.cells(
+                        surface,
+                        self.capabilities.color == tg_terminal::ColorLevel::Monochrome,
+                    )?;
+                }
+                Ok(())
             },
         )?;
         if output.output().len() > self.max_ansi_bytes {
@@ -511,12 +522,14 @@ struct ExternalInteractiveState {
     input: ExternalInputAdapter,
     frame: ExternalInteractiveFrameAdapter,
     controls: Controls,
+    local_keys: controls::LocalKeys,
     tabs: tabs::Tabs,
     screen_rows: u16,
     default_density: Option<LayoutDensity>,
     hybrid: bool,
     native: Option<BandRenderer>,
     custom_viewport: bool,
+    hints: Option<hints::Hints>,
     last_png: Option<String>,
     clear_image: bool,
 }
@@ -650,6 +663,7 @@ impl ExternalInteractiveState {
             custom_viewport: options.custom_viewport,
             default_density: layout_density,
             screen_rows: request.terminal_rows,
+            hints: None,
             last_png: None,
             clear_image: true,
             target,
@@ -664,6 +678,7 @@ impl ExternalInteractiveState {
             input,
             frame,
             controls: Controls::new(options, home),
+            local_keys: controls::LocalKeys::default(),
         };
         if !state.custom_viewport
             && (state.hybrid || state.native.is_some() || rows != request.terminal_rows)
@@ -997,7 +1012,10 @@ where
             Action::Ignore | Action::Forward => {}
         }
         action = Action::Ignore;
-        let visible = focused && state.shows_page() && state.controls.address.is_none();
+        let visible = focused
+            && state.shows_page()
+            && state.controls.address.is_none()
+            && state.hints.is_none();
         let engine = running
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
@@ -1024,6 +1042,12 @@ where
                     Ok(event) if event.method == "Page.javascriptDialogOpening" => {
                         if event.session_id.as_ref() == Some(&engine.target_session_id) {
                             state.controls.notice = Some("Page dialog dismissed");
+                            action = Action::Controls;
+                        }
+                    }
+                    Ok(event) if matches!(event.method.as_str(), "Page.loadEventFired" | "Page.navigatedWithinDocument") => {
+                        if let Some(session) = event.session_id.as_deref() {
+                            state.refresh_location(&mut engine.cdp, session).await?;
                             action = Action::Controls;
                         }
                     }
@@ -1101,6 +1125,7 @@ where
             }
             Some(InteractiveEvent::Resize { columns, rows }) => {
                 if let Some(engine) = running.as_mut() {
+                    state.cancel_hints(engine).await?;
                     engine.stop_feed().await?;
                 }
                 apply_resize(running, state, columns, rows, cancellation, &clock).await?;
@@ -1227,6 +1252,7 @@ async fn configure_target(
             Err(error) => return Err(error.into()),
         }
     }
+    state.hints = None;
     state.tabs.bind(id, session.clone());
     tabs::discover(cdp).await?;
     Ok(session)
@@ -1325,14 +1351,26 @@ where
     let running = running
         .as_mut()
         .ok_or(ExternalInteractiveError::StateUnavailable)?;
-    let data = if let Some(data) = running.feed.pending.take() {
-        data
-    } else {
-        capture(running, cancellation).await?
-    };
-    if state.last_png.as_deref() == Some(data.as_str()) {
-        return Ok(false);
-    }
+    let (data, text) =
+        if let Some(frozen) = state.hints.as_mut().and_then(|layer| layer.frame.take()) {
+            frozen
+        } else {
+            let data = if let Some(data) = running.feed.pending.take() {
+                data
+            } else {
+                capture(running, cancellation).await?
+            };
+            if state.hints.is_none() && state.last_png.as_deref() == Some(data.as_str()) {
+                return Ok(false);
+            }
+            let text = if state.hybrid && state.native.is_none() {
+                let mut page = running.cdp.session(running.target_session_id.clone())?;
+                TextLayer::capture(&mut page).await.ok()
+            } else {
+                None
+            };
+            (data, text)
+        };
     let control = TerminalTransactionControl::new(cancellation, clock, None);
     let changed = if let Some(native) = &mut state.native {
         let rows = page_rows(state.rows);
@@ -1341,33 +1379,38 @@ where
             state.frame.decode_limits,
             &control,
         )?;
-        let surface = crate::graphics::fit(decoded, PixelSize::terminal(state.columns, rows))
+        let mut surface = crate::graphics::fit(decoded, PixelSize::terminal(state.columns, rows))
             .map_err(ExternalFrameError::Projection)?;
+        if let Some(hints) = &state.hints {
+            hints.pixels(&mut surface, state.columns, rows);
+        }
         let out = native
             .render(&surface, state.columns, rows, state.frame.max_ansi_bytes)
             .map_err(ExternalFrameError::Projection)?;
         writer.write_all(&out)?;
         !out.is_empty()
     } else {
-        let text = if state.hybrid {
-            let mut page = running.cdp.session(running.target_session_id.clone())?;
-            TextLayer::capture(&mut page).await.ok()
-        } else {
-            None
-        };
         let generation = state
             .frame
             .issued_generation
             .checked_add(1)
             .ok_or(ExternalInteractiveError::CounterExhausted)?;
-        let frame = state
-            .frame
-            .project_with_text(generation, &data, &control, text.as_ref())?;
+        let frame = state.frame.project_with_text(
+            generation,
+            &data,
+            &control,
+            text.as_ref(),
+            state.hints.as_ref(),
+        )?;
         writer.write_all(frame.output())?;
         !frame.is_identical()
     };
     // Avoid retaining multi-megabyte photograph payloads solely for duplicate detection.
-    state.last_png = (data.len() <= 1024 * 1024).then_some(data);
+    if let Some(layer) = &mut state.hints {
+        layer.frame = Some((data, text));
+    } else {
+        state.last_png = (data.len() <= 1024 * 1024).then_some(data);
+    }
     Ok(changed)
 }
 

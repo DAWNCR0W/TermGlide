@@ -14,10 +14,17 @@ const MAX_BYTES: usize = 128 * 1024;
 const MAX_LINE_WIDTH: usize = 88;
 const MAX_QUERY_BYTES: usize = 256;
 
-struct Search {
-    // Offsets into the snapshot remain valid when the viewport reflows.
-    matches: Vec<usize>,
-    current: usize,
+mod outline;
+mod search;
+
+use outline::Heading;
+use search::Search;
+
+/// UTF-16 positions in the rendered document, excluding whitespace.
+pub(crate) struct HeadingSpan {
+    pub level: u8,
+    pub start: usize,
+    pub end: usize,
 }
 
 pub(crate) struct Reader {
@@ -29,6 +36,8 @@ pub(crate) struct Reader {
     margin: usize,
     prompt: Option<AddressBar>,
     search: Option<Search>,
+    headings: Vec<Heading>,
+    outline: Option<usize>,
 }
 
 impl Reader {
@@ -42,6 +51,8 @@ impl Reader {
             margin: 0,
             prompt: None,
             search: None,
+            headings: Vec::new(),
+            outline: None,
         };
         reader.resize(columns, rows);
         reader
@@ -71,6 +82,56 @@ impl Reader {
                 .is_some_and(|line| !(self.top..self.top + self.rows).contains(&line))
         {
             self.show_match();
+        }
+    }
+
+    /// Refresh from the already loaded document. Anchor the viewport to a
+    /// visible line so a cookie banner or a new paragraph won't lose our place.
+    pub(crate) fn refresh(&mut self, text: &str, headings: &[HeadingSpan]) {
+        let fresh = sanitize(text);
+        let old = self.lines[self.top].start;
+        let start = self
+            .lines
+            .iter()
+            .skip(self.top)
+            .take(self.rows.max(1))
+            .find(|range| !range.is_empty())
+            .and_then(|range| {
+                let label = &self.text[range.clone()];
+                let middle = fresh.ceil_char_boundary(range.start.min(fresh.len()));
+                let end = fresh.floor_char_boundary(range.end.min(fresh.len()));
+                // Search from both sides to keep overlapping occurrences,
+                // including the original offset in a repeated run.
+                let before = fresh[..end].rfind(label);
+                let after = fresh[middle..].find(label).map(|i| i + middle);
+                before
+                    .into_iter()
+                    .chain(after)
+                    .min_by_key(|offset| offset.abs_diff(range.start))
+                    .map(|offset| offset.saturating_sub(range.start - old))
+            })
+            .unwrap_or(old.min(fresh.len()));
+        self.text = fresh;
+        self.prompt = None;
+        let search = self.search.take();
+        self.lines.clear();
+        self.resize(self.columns as u16, self.rows as u16);
+        self.top = self.line_at(start).min(self.last_top());
+        self.set_headings(headings);
+        if let Some(previous) = search {
+            let anchor = previous.selected().map_or(start, |hit| {
+                start.saturating_add(hit.start).saturating_sub(old)
+            });
+            let mut current = Search::new(&self.text, previous.query, start);
+            if let Some((index, _)) = current
+                .matches
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, hit)| hit.start.abs_diff(anchor))
+            {
+                current.current = index;
+            }
+            self.search = Some(current);
         }
     }
 
@@ -118,6 +179,9 @@ impl Reader {
             }
             return true;
         }
+        if self.outline_input(input) {
+            return true;
+        }
         if let InputEvent::Key {
             code: KeyCode::Character(ch),
             modifiers,
@@ -142,13 +206,7 @@ impl Reader {
                     if let Some(search) = &mut self.search
                         && !search.matches.is_empty()
                     {
-                        let count = search.matches.len();
-                        let backwards = *ch == 'N' || modifiers.contains(Modifiers::SHIFT);
-                        search.current = if backwards {
-                            (search.current + count - 1) % count
-                        } else {
-                            (search.current + 1) % count
-                        };
+                        search.step(*ch == 'N' || modifiers.contains(Modifiers::SHIFT));
                         self.show_match();
                     }
                     return true;
@@ -164,26 +222,19 @@ impl Reader {
             self.search = None;
             return;
         }
-        // ASCII folding preserves byte offsets and leaves Korean text intact.
-        let matches: Vec<_> = self
-            .text
-            .to_ascii_lowercase()
-            .match_indices(&query.to_ascii_lowercase())
-            .map(|(offset, _)| offset)
-            .collect();
-        let start = self.lines[self.top].start;
-        let current = matches.partition_point(|&offset| offset < start);
-        let current = if current < matches.len() { current } else { 0 };
-        self.search = Some(Search { matches, current });
+        self.search = Some(Search::new(
+            &self.text,
+            query.to_owned(),
+            self.lines[self.top].start,
+        ));
         self.show_match();
     }
 
     fn match_line(&self) -> Option<usize> {
-        let search = self.search.as_ref()?;
-        search
-            .matches
-            .get(search.current)
-            .map(|&offset| self.line_at(offset))
+        self.search
+            .as_ref()?
+            .selected()
+            .map(|hit| self.line_at(hit.start))
     }
 
     fn show_match(&mut self) {
@@ -205,8 +256,8 @@ impl Reader {
                     return false;
                 }
                 match code {
-                    KeyCode::Up => self.top.saturating_sub(1),
-                    KeyCode::Down => self.top + 1,
+                    KeyCode::Up | KeyCode::Character('k') => self.top.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Character('j') => self.top + 1,
                     KeyCode::Left | KeyCode::PageUp => self.top.saturating_sub(page),
                     KeyCode::Character(' ') if modifiers.contains(Modifiers::SHIFT) => {
                         self.top.saturating_sub(page)
@@ -232,22 +283,47 @@ impl Reader {
     }
 
     pub(crate) fn draw(&self, writer: &mut (impl Write + ?Sized)) -> io::Result<()> {
-        let highlight = self.match_line();
+        if let Some(selected) = self.outline {
+            return self.draw_outline(writer, selected);
+        }
+        let highlight = self.search.as_ref().and_then(Search::selected);
         for row in 0..self.rows {
             write!(writer, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
             if let Some(range) = self.lines.get(self.top + row).filter(|_| self.columns > 0) {
                 let line = &self.text[range.clone()];
-                // A one-column terminal cannot display a wide grapheme.
-                let line = if line.width() > self.columns - 2 * self.margin {
-                    "?"
-                } else {
-                    line
-                };
                 write!(writer, "{:width$}", "", width = self.margin)?;
-                if highlight == Some(self.top + row) {
-                    write!(writer, "\x1b[7m{line}\x1b[0m")?;
+                if line.width() > self.columns - 2 * self.margin {
+                    writer.write_all(b"?")?;
+                    continue;
+                }
+                let index = self
+                    .headings
+                    .partition_point(|h| h.range.end <= range.start);
+                let heading = self
+                    .headings
+                    .get(index)
+                    .is_some_and(|h| h.range.start < range.end);
+                if heading {
+                    writer.write_all(b"\x1b[1m")?;
+                }
+                if let Some(hit) = highlight
+                    .filter(|h| !range.is_empty() && h.start < range.end && range.start < h.end)
+                {
+                    let start = hit.start.saturating_sub(range.start);
+                    let end = hit.end.min(range.end) - range.start;
+                    write!(
+                        writer,
+                        "{}\x1b[7m{}\x1b[0m{}{}",
+                        &line[..start],
+                        &line[start..end],
+                        if heading { "\x1b[1m" } else { "" },
+                        &line[end..]
+                    )?;
                 } else {
                     writer.write_all(line.as_bytes())?;
+                }
+                if heading {
+                    writer.write_all(b"\x1b[0m")?;
                 }
             }
         }
@@ -255,6 +331,13 @@ impl Reader {
     }
 
     pub(crate) fn status(&self) -> String {
+        if let Some(index) = self.outline {
+            return format!(
+                "Outline {}/{}  Enter Jump  Esc Back  Arrows  PgUp/PgDn  Ctrl-C Quit",
+                index + 1,
+                self.headings.len()
+            );
+        }
         if let Some(prompt) = &self.prompt {
             let query = sanitize(prompt.text());
             return format!("Find /{query}  Enter Jump  Esc Cancel  Ctrl-C Quit");
@@ -269,11 +352,16 @@ impl Reader {
                 search.matches.len()
             );
         }
+        let sections = if self.headings.is_empty() {
+            ""
+        } else {
+            "o Outline  "
+        };
         let total = self.lines.len();
         let end = (self.top + self.rows).min(total);
         let percent = if total == 0 { 100 } else { end * 100 / total };
         format!(
-            "Read {percent}%  {end}/{total}  / Find  r/Esc Back  Ctrl-C Quit  Arrows  PgUp/PgDn"
+            "Read {percent}%  {end}/{total}  / Find  {sections}r/Esc Back  Ctrl-C Quit  Ctrl-R Refresh  j/k Scroll"
         )
     }
 }
@@ -386,6 +474,112 @@ mod tests {
         assert!(reader.handle_input(&key(KeyCode::Character('n'))));
         assert!(reader.status().starts_with("Match 1/2"));
         Ok(())
+    }
+
+    #[test]
+    fn search_selects_only_the_chosen_occurrence_and_spans_wrapped_lines() -> io::Result<()> {
+        let mut reader = Reader::new("prefix aBc abc suffix", 31, 3);
+        reader.find("abc");
+        reader.handle_input(&key(KeyCode::Character('n')));
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("prefix aBc \x1b[7mabc\x1b[0m suffix"));
+        reader.find("abc abc");
+        reader.resize(6, 3);
+        output.clear();
+        reader.draw(&mut output)?;
+        let drawn = String::from_utf8_lossy(&output);
+        assert!(drawn.contains("\x1b[7maBc\x1b[0m"));
+        assert!(drawn.contains("\x1b[7mabc\x1b[0m"));
+        Ok(())
+    }
+
+    #[test]
+    fn outline_uses_rendered_offsets_and_reflows_before_jumping() -> io::Result<()> {
+        let mut reader = Reader::new("Intro\nSee Part here\nPart\nbody\nPart\nlast", 25, 2);
+        reader.set_headings(&[
+            HeadingSpan {
+                level: 1,
+                start: 0,
+                end: 5,
+            },
+            HeadingSpan {
+                level: 2,
+                start: 16,
+                end: 20,
+            },
+            HeadingSpan {
+                level: 2,
+                start: 24,
+                end: 28,
+            },
+            HeadingSpan {
+                level: 3,
+                start: 60,
+                end: 65,
+            },
+        ]);
+        reader.handle_input(&key(KeyCode::Character('o')));
+        assert!(reader.status().starts_with("Outline 1/3"));
+        reader.handle_input(&key(KeyCode::End));
+        reader.resize(6, 2);
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[7mPart\x1b[0m"));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert_eq!(
+            reader.lines[reader.top].start,
+            reader.text.rfind("Part").unwrap_or_default()
+        );
+        reader.handle_input(&key(KeyCode::Home));
+        reader.handle_input(&key(KeyCode::Tab));
+        assert_eq!(
+            reader.lines[reader.top].start,
+            reader.text.find("\nPart").unwrap_or_default() + 1
+        );
+        reader.handle_input(&key(KeyCode::Character('o')));
+        reader.handle_input(&key(KeyCode::Escape));
+        assert!(reader.outline.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn outline_skips_an_identical_navigation_label_and_keeps_multiline_headings() -> io::Result<()>
+    {
+        let mut reader = Reader::new("🚃 Title\nnav\nTitle\ncontinued\nlast", 26, 2);
+        reader.set_headings(&[HeadingSpan {
+            level: 1,
+            start: 10,
+            end: 24,
+        }]);
+        reader.handle_input(&key(KeyCode::Character('o')));
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("Title continued"));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert_eq!(reader.top, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_keeps_the_same_offset_in_overlapping_runs() {
+        let mut reader = Reader::new("xaaaaaaa", 4, 1);
+        reader.handle_input(&key(KeyCode::Down));
+        reader.refresh("xaaaaaaa", &[]);
+        assert_eq!(reader.lines[reader.top], 4..8);
+    }
+
+    #[test]
+    fn refresh_reanchors_a_selection_below_a_new_paragraph() {
+        let mut reader = Reader::new("first\nneedle A\nneedle B\nlast", 30, 2);
+        reader.find("needle");
+        reader.handle_input(&key(KeyCode::Character('n')));
+        reader.refresh("new\nneedle 0\nfirst\nneedle A\nneedle B\nlast", &[]);
+        assert_eq!(&reader.text[reader.lines[reader.top].clone()], "needle B");
+        assert!(reader.status().starts_with("Match 3/3"));
+        reader.refresh("changed", &[]);
+        assert_eq!(reader.top, 0);
+        assert!(reader.status().starts_with("No matches"));
     }
 
     #[test]

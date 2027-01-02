@@ -4,6 +4,9 @@
 //! It never invokes location delivery, clipboard reads, or media capture, so no sensitive data is
 //! collected while the test confirms that an ungranted profile remains prompt-or-denied.
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -27,7 +30,9 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use url::Url;
 
-const CDP_TIMEOUT: Duration = Duration::from_secs(5);
+// The OS permission service can take several seconds on a fresh Windows
+// profile. Keep the existing 12 s deadline for the entire journey.
+const CDP_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 10 } else { 5 });
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_HEADER_IDLE_TIMEOUT: Duration = Duration::from_millis(250);
 const JOURNEY_TIMEOUT: Duration = Duration::from_secs(12);
@@ -350,7 +355,9 @@ async fn exercise_permission_journey(
     origin: &Url,
     apply_notification_denial: bool,
 ) -> TestResult<PermissionObservation> {
-    let mut session = CdpSession::connect(endpoint, cdp_limits()).await?;
+    let mut session = CdpSession::connect(endpoint, cdp_limits())
+        .await
+        .map_err(|e| test_error(format!("permission profile CDP connection: {e}")))?;
     let operation = match timeout(
         JOURNEY_TIMEOUT,
         run_permission_journey(&mut session, origin, apply_notification_denial),
@@ -375,7 +382,10 @@ async fn run_permission_journey(
     origin: &Url,
     apply_notification_denial: bool,
 ) -> TestResult<PermissionObservation> {
-    let version = session.browser_version().await?;
+    let version = session
+        .browser_version()
+        .await
+        .map_err(|e| test_error(format!("permission profile browser version: {e}")))?;
     ensure(
         !version.protocol_version.is_empty()
             && !version.product.is_empty()
@@ -398,10 +408,14 @@ async fn run_permission_journey(
             "initial permission boundary page",
         )
         .await?;
-        let baseline = current_permission_snapshot(&mut target).await?;
+        let baseline = current_permission_snapshot(&mut target)
+            .await
+            .map_err(|e| test_error(format!("initial permission query: {e}")))?;
         assert_no_user_grant(&baseline, "initial permission boundary")?;
         cancel_inflight_permission_observation(&mut target).await?;
-        let after_cancellation = current_permission_snapshot(&mut target).await?;
+        let after_cancellation = current_permission_snapshot(&mut target)
+            .await
+            .map_err(|e| test_error(format!("permission query after cancellation: {e}")))?;
         assert_no_user_grant(&after_cancellation, "post-cancellation permission boundary")?;
         ensure(
             after_cancellation.observation_started,
@@ -419,7 +433,9 @@ async fn run_permission_journey(
             "notification-denied permission override",
         )
         .await?;
-        let overridden = current_permission_snapshot(&mut target).await?;
+        let overridden = current_permission_snapshot(&mut target)
+            .await
+            .map_err(|e| test_error(format!("permission query after denial: {e}")))?;
         assert_no_user_grant(&overridden, "notification-denied permission override")?;
         ensure(
             overridden.notifications == "denied" && overridden.notification_permission == "denied",
@@ -528,12 +544,18 @@ async fn navigate_and_wait(
     url: &str,
     label: &str,
 ) -> TestResult {
-    let navigation = target.navigate(url).await?;
+    let navigation = target
+        .navigate(url)
+        .await
+        .map_err(|e| test_error(format!("{label} navigation: {e}")))?;
     ensure(
         navigation.error_text.is_none(),
         format!("{label} navigation failed: {:?}", navigation.error_text),
     )?;
-    target.wait_for_load().await?;
+    target
+        .wait_for_load()
+        .await
+        .map_err(|e| test_error(format!("{label} load: {e}")))?;
     Ok(())
 }
 
@@ -735,18 +757,8 @@ impl LoopbackFixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let origin = Url::parse(&format!("http://{address}/"))?;
-        let (shutdown, mut receiver) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut receiver => return Ok(()),
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted?;
-                        serve_connection(stream).await?;
-                    }
-                }
-            }
-        });
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(loopback::serve(listener, receiver, serve_connection));
         Ok(Self {
             origin,
             shutdown: Some(shutdown),

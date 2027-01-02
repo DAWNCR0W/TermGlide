@@ -440,6 +440,7 @@ async fn render_connected_session(
 pub(crate) struct VisibleText {
     pub text: String,
     pub article_start: Option<String>,
+    pub headings: Vec<crate::reader::HeadingSpan>,
 }
 
 /// Read rendered text without sending an unbounded string over CDP. The reader
@@ -452,6 +453,7 @@ pub(crate) async fn visible_text(
     // UTF-16 code units never outnumber UTF-8 bytes. Limit the transfer first,
     // then enforce the actual byte budget on the decoded, terminal-safe text.
     let limit = max_bytes.min(CdpLimits::default().max_message_bytes);
+    let outline = include_str!("reader/headings.js");
     let expression = format!(
         r#"(() => {{
             const text = document.body?.innerText ?? '';
@@ -461,14 +463,16 @@ pub(crate) async fn visible_text(
             // A single rendered article is a useful entry point on long pages.
             // Keep the full document so Home, search and scrolling still reach the navigation.
             let article = '';
+            const headings = [];
             if ({reader}) {{
                 const articles = document.getElementsByTagName('article');
                 if (articles.length === 1 && articles[0].getClientRects().length) {{
                     const body = articles[0].innerText.trim();
                     if (body.length >= 160) article = body.slice(0, 96).toWellFormed();
                 }}
+                headings.push(...{outline}(text.slice(0,end)));
             }}
-            return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article}};
+            return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article, headings}};
         }})()"#
     );
     let evaluation = target.runtime_evaluate(&expression, true).await?;
@@ -485,9 +489,29 @@ pub(crate) async fn visible_text(
         .as_str()
         .filter(|anchor| reader && !anchor.is_empty() && anchor.len() <= 384)
         .map(str::to_owned);
+    let headings = value["headings"]
+        .as_array()
+        .filter(|_| reader)
+        .into_iter()
+        .flatten()
+        .take(200)
+        .filter_map(|entry| {
+            let level = entry[0].as_u64().filter(|n| (1..=6).contains(n))?;
+            let start = usize::try_from(entry[1].as_u64()?).ok()?;
+            let end = usize::try_from(entry[2].as_u64()?).ok()?;
+            (start < end && end <= limit && end - start <= 256).then_some(
+                crate::reader::HeadingSpan {
+                    level: level as u8,
+                    start,
+                    end,
+                },
+            )
+        })
+        .collect();
     Ok(VisibleText {
         text,
         article_start,
+        headings,
     })
 }
 

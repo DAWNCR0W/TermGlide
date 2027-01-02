@@ -9,11 +9,12 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use url::Url;
 
+use super::location::Location;
 use super::{
     ExternalInteractiveError, ExternalInteractiveState, InteractiveOptions, RunningExternalEngine,
     ZoomDirection, apply_zoom,
 };
-use crate::address_bar::{AddressBar, Edit};
+use crate::address_bar::Edit;
 use crate::external::visible_text;
 use crate::links::{LinkAction, Links};
 use crate::reader::Reader;
@@ -27,10 +28,32 @@ pub(super) enum View {
 
 pub(super) struct Controls {
     pub(super) view: View,
-    pub(super) address: Option<AddressBar>,
+    pub(super) address: Option<Location>,
     pub(super) notice: Option<&'static str>,
     pub(super) search_template: String,
-    pub(super) consumed: Option<KeyCode>,
+}
+
+// A second shortcut can be pressed before the first release, even across a
+// tab switch. Terminals that emit only presses must not grow this indefinitely.
+#[derive(Default)]
+pub(super) struct LocalKeys(Vec<KeyCode>);
+
+impl LocalKeys {
+    pub(super) fn consume(&mut self, code: &KeyCode) {
+        self.remove(code);
+        if self.0.len() == 64 {
+            self.0.remove(0);
+        }
+        self.0.push(code.clone());
+    }
+
+    fn remove(&mut self, code: &KeyCode) -> bool {
+        if let Some(index) = self.0.iter().position(|entry| entry == code) {
+            self.0.remove(index);
+            return true;
+        }
+        false
+    }
 }
 
 impl Controls {
@@ -46,10 +69,9 @@ impl Controls {
     pub(super) fn new(options: InteractiveOptions, home: bool) -> Self {
         Self {
             view: if home { View::Help } else { View::Page },
-            address: home.then(AddressBar::default),
+            address: home.then(Location::default),
             notice: None,
             search_template: options.search_template,
-            consumed: None,
         }
     }
 }
@@ -73,6 +95,7 @@ impl ExternalInteractiveState {
             Ok(snapshot) if !snapshot.text.trim().is_empty() => {
                 let mut reader =
                     Reader::new(&snapshot.text, self.columns, self.rows.saturating_sub(1));
+                reader.set_headings(&snapshot.headings);
                 if let Some(article) = snapshot.article_start {
                     reader.jump_to_article(&article);
                 }
@@ -110,7 +133,9 @@ impl ExternalInteractiveState {
         if let Some(bar) = &controls.address {
             return bar.draw(out, self.rows, self.columns);
         }
-        let text = if let Some(notice) = controls.notice {
+        let text = if let Some(hints) = &self.hints {
+            hints.status()
+        } else if let Some(notice) = controls.notice {
             format!(" {notice}   g URL   ? Help   Ctrl-C Quit ")
         } else {
             match &controls.view {
@@ -143,8 +168,8 @@ fn page_status(url: &Url, columns: u16) -> String {
         0..=24 => " g URL  r Read  ^C Quit",
         25..=39 => " g URL  r Read  ? Help  ^C Quit ",
         40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
-        75..=109 => " g URL  r Read  f Links  ^K Menu  ? Help  Ctrl-C Quit ",
-        _ => " g URL  r Read  f Links  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
+        75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
+        _ => " g URL  r Read  f Links  h Hints  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
@@ -174,6 +199,7 @@ pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::
         "r / F2            Read page text",
         "/  n  N           Find, next, previous in reader",
         "f / F3            Filter and open links",
+        "h / F6            Label visible controls",
         "[ / Alt+Left      Back",
         "] / Alt+Right     Forward",
         "+ / -             Zoom in / out",
@@ -226,7 +252,7 @@ async fn settle_navigation(
 async fn submit(
     engine: &mut RunningExternalEngine,
     state: &mut ExternalInteractiveState,
-    bar: AddressBar,
+    bar: Location,
 ) -> Result<Action, ExternalInteractiveError> {
     if bar.text().trim().is_empty() {
         return Ok(Action::Controls);
@@ -276,18 +302,30 @@ pub(super) async fn handle_input(
         ..
     } = input
     {
-        if state.controls.consumed.as_ref() == Some(code) {
-            state.controls.consumed = None;
+        if state.local_keys.remove(code) {
             return Ok(Action::Ignore);
         }
-        return Ok(if state.controls.address.is_none() && state.shows_page() {
-            Action::Forward
-        } else {
-            Action::Ignore
-        });
+        return Ok(
+            if state.controls.address.is_none() && state.shows_page() && state.hints.is_none() {
+                Action::Forward
+            } else {
+                Action::Ignore
+            },
+        );
     }
     let was_page = state.shows_page();
-    let action = if let Some(action) =
+    let had_hints = state.hints.is_some();
+    let hint_action = if had_hints {
+        let engine = running
+            .as_mut()
+            .ok_or(ExternalInteractiveError::StateUnavailable)?;
+        state.hint_input(engine, input, cancellation, clock).await?
+    } else {
+        None
+    };
+    let action = if let Some(action) = hint_action {
+        action
+    } else if let Some(action) =
         super::tabs::route(running, state, input, cancellation, clock).await?
     {
         action
@@ -297,8 +335,20 @@ pub(super) async fn handle_input(
     } else {
         route_input(running, state, input, cancellation, clock).await?
     };
+    let action = if had_hints
+        && state.hints.is_none()
+        && matches!(action, Action::Ignore | Action::Controls)
+    {
+        Action::Render
+    } else {
+        action
+    };
     if let InputEvent::Key { code, .. } = input {
-        state.controls.consumed = (!matches!(action, Action::Forward)).then(|| code.clone());
+        if matches!(action, Action::Forward) {
+            state.local_keys.remove(code);
+        } else {
+            state.local_keys.consume(code);
+        }
     }
     if !was_page && state.shows_page() {
         state.invalidate_image();
@@ -333,6 +383,17 @@ async fn route_input(
             }
             return Ok(Action::Ignore);
         }
+        if let InputEvent::Key {
+            code: code @ (KeyCode::Up | KeyCode::Down),
+            modifiers,
+            ..
+        } = input
+            && modifiers.is_empty()
+        {
+            let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+            bar.recall(&mut target, *code == KeyCode::Up).await?;
+            return Ok(Action::Controls);
+        }
         return match bar.edit(input) {
             Edit::Submit => {
                 let bar = state.controls.address.take().unwrap_or_default();
@@ -345,6 +406,22 @@ async fn route_input(
             Edit::Redraw => Ok(Action::Controls),
             Edit::None => Ok(Action::Ignore),
         };
+    }
+    if matches!(input, InputEvent::Key {
+        code: KeyCode::Character('r' | 'R'), modifiers, kind: KeyEventKind::Press, ..
+    } if *modifiers == Modifiers::CONTROL)
+        && let View::Reader(reader) = &mut state.controls.view
+    {
+        let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+        let budget = state.frame.max_ansi_bytes.min(128 * 1024);
+        match visible_text(&mut target, budget, true).await {
+            Ok(snapshot) if !snapshot.text.trim().is_empty() => {
+                reader.refresh(&snapshot.text, &snapshot.headings);
+                state.controls.notice = None;
+            }
+            _ => state.controls.notice = Some("Could not refresh reader"),
+        }
+        return Ok(Action::Render);
     }
     // Leave printable keys to the active panel (including its search field),
     // while keeping terminal-level navigation available from every panel.
@@ -417,7 +494,7 @@ async fn route_input(
     );
     let shortcut = matches!(
         code,
-        KeyCode::Character('g' | 'r' | 'f' | 'l' | '+' | '-' | '?' | '[' | ']')
+        KeyCode::Character('g' | 'r' | 'f' | 'h' | 'l' | '+' | '-' | '?' | '[' | ']')
     );
     if plain && on_page && shortcut {
         let mut target = engine.cdp.session(engine.target_session_id.clone())?;
@@ -428,12 +505,18 @@ async fn route_input(
 
     state.controls.notice = None;
     match code {
+        KeyCode::Function(6) | KeyCode::Character('h') if plain && on_page => {
+            state.open_hints(engine).await
+        }
         KeyCode::Character('g') if plain => {
-            state.controls.address = Some(AddressBar::default());
+            state.controls.address = Some(Location::default());
             Ok(Action::Controls)
         }
         KeyCode::Character('l' | 'L') if ctrl => {
-            state.controls.address = Some(AddressBar::default());
+            state
+                .refresh_location(&mut engine.cdp, &engine.target_session_id)
+                .await?;
+            state.controls.address = Some(Location::current(&state.target));
             Ok(Action::Controls)
         }
         KeyCode::Escape if !on_page => {
@@ -547,6 +630,24 @@ pub(super) async fn reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_keys_keep_overlapping_releases_and_press_only_terminals_bounded() {
+        let mut local = LocalKeys::default();
+        let first = KeyCode::Character('a');
+        let second = KeyCode::Character('s');
+        local.consume(&first);
+        local.consume(&second);
+        local.consume(&second);
+        assert!(local.remove(&first));
+        assert!(local.remove(&second));
+        assert!(!local.remove(&second));
+        for n in 0..1000 {
+            local.consume(&KeyCode::Functional(n));
+        }
+        assert!(local.0.len() <= 64);
+        assert!(local.remove(&KeyCode::Functional(999)));
+    }
 
     #[test]
     fn address_entry_shares_cli_resolution_and_rejects_credentials() {

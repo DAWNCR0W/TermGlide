@@ -223,3 +223,97 @@ async fn page_dialogs_dismiss_without_confirming_or_echoing_messages() -> TestRe
     assert!(!ansi.contains("DIALOG_ONLY"));
     Ok(())
 }
+
+#[tokio::test]
+async fn keyboard_hints_click_the_real_visible_node_and_keep_local_keys_out_of_the_page()
+-> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <button hidden>Hidden</button>
+        <button disabled>Disabled</button>
+        <button style="opacity:0">Transparent</button>
+        <button onclick="record(event)">Choose</button>
+        <p id="result">Waiting</p>
+        <script>
+          let keys = '';
+          document.addEventListener('keydown', event => keys += event.key);
+          document.addEventListener('keyup', event => keys += event.key);
+          function record(e) {
+            document.getElementById('result').textContent = 'Clicked trusted=' + e.isTrusted + ' keys=[' + keys + ']';
+          }
+          // Do not use this site's replacement DOM helpers to resolve input.
+          document.elementFromPoint = () => null;
+        </script>"#;
+    let mut events = Vec::new();
+    events.extend(key(KeyCode::Character('h'), Modifiers::empty()));
+    events.push(input(InputEvent::Paste("a".into())));
+    events.extend(key(KeyCode::Tab, Modifiers::empty()));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Hints  1"));
+    assert!(ansi.contains("Hints  A"));
+    assert!(ansi.contains("Clicked trusted=true keys=[]"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn overlapping_hint_keys_do_not_release_into_the_activated_control() -> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <style>button {width:90px;height:45px}</style>
+        <p id="log">Waiting</p>
+        <script>
+        const output = document.getElementById("log");
+        for(let i=0;i<18;i++){
+            const button = document.createElement("button");
+            button.textContent = String(i+1);
+            button.onclick = () => output.textContent = "Choice " + (i+1);
+            document.body.appendChild(button);
+        }
+        document.onkeyup = event => output.textContent += " leaked " + event.key;
+        </script>"#;
+    let mut events = Vec::from(key(KeyCode::Character('h'), Modifiers::empty()));
+    let [down_s, up_s] = key(KeyCode::Character('s'), Modifiers::empty());
+    let [down_a, up_a] = key(KeyCode::Character('a'), Modifiers::empty());
+    events.extend([down_s, down_a, up_s, up_a]);
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Choice 17"));
+    assert!(!ansi.contains("leaked"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_outline_and_keyboard_search_respect_hidden_headings() -> TestResult {
+    let document = r#"<!doctype html><meta charset=utf-8>
+        <h1>Start</h1><h2 hidden>Hidden</h2><p>안녕하세요</p>
+        <h2>도시<br>안내</h2><p>Search ÖL twice ÖL</p>"#;
+    let mut events = Vec::new();
+    for code in [
+        KeyCode::Function(2),
+        KeyCode::Character('o'),
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Character('/'),
+    ] {
+        events.extend(key(code, Modifiers::empty()));
+    }
+    events.push(input(InputEvent::Paste("öl".into())));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Character('n'), Modifiers::empty()));
+    events.extend(key(KeyCode::Character('r'), Modifiers::CONTROL));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    assert!(ansi.contains("Outline 2/2"));
+    assert!(ansi.contains("도시 안내"));
+    assert!(ansi.contains("twice \x1b[7mÖL\x1b[0m"));
+    assert!(ansi.matches("Match 2/2").count() >= 2);
+    Ok(())
+}

@@ -71,7 +71,9 @@ selected mode and Chrome installation.
 - A local Google Chrome, Chromium, or compatible Chromium executable.
 - An xterm-compatible TTY for interactive mode.
 
-If Chrome is installed outside the usual locations, pass `--browser-executable /absolute/path/to/chrome`.
+If Chrome is installed outside the usual locations, set `TERMGLIDE_BROWSER` to its absolute
+executable path. Pass `--browser-executable /absolute/path/to/chrome` for a one-time override.
+Check the selected path with `termglide doctor`.
 
 ## Build from source
 
@@ -97,7 +99,8 @@ The default start prompt runs before Chrome launches. Use `--tab URL` up to 15 t
 alongside the primary address. Each extra tab loads on first selection. A session can
 hold up to 16 tabs, including pages opened by websites. Changing tabs keeps live page
 state, the address draft, zoom and reading position. Closing a tab discards its page
-state. Reopening its URL starts a fresh navigation. Closing the last tab exits.
+state. When you close a tab opened from another page, you return to its opener if it is
+still loaded. Reopening a closed URL starts a fresh navigation. Closing the last tab exits.
 
 ### Managing background tabs
 
@@ -120,12 +123,20 @@ Run `termglide` without a URL to open the address bar on the default start scree
 Type a URL, a local address such as `localhost:3000`, or a search phrase. The address bar and
 CLI use the same search provider. Use arrows, Home, End, Delete and Backspace to edit text.
 `Ctrl-U` clears the line. Pasting never submits an address automatically.
+Press `Ctrl-L` to select the current HTTP(S) address. Start typing to replace it or
+press `End` to append. Press `Up` for earlier web addresses in this tab and `Down`
+to return to your draft. The list comes from the tab's current navigation history and
+is discarded when the field closes. TermGlide keeps file paths and data URLs out of the field.
 
 | Action | Keys |
 | --- | --- |
-| Open the address bar | `g` or `Ctrl-L` |
+| Start a new address or search | `g` |
+| Select the current address | `Ctrl-L` |
+| Click a visible control | `h` or `F6`, then type the label |
 | Open a readable snapshot | `r` or `F2` |
 | Search the snapshot | `/`, type a query, then `Enter`. Use `n` and `N` to cycle through hits |
+| Navigate reader sections | `o` for the outline, or `Tab` and `Shift-Tab` to jump between headings |
+| Refresh the reader without reloading the page | `Ctrl-R` in reader mode |
 | Browse links | `f` or `F3`, type to filter, then arrows and `Enter` |
 | Back and forward | `[` and `]`, or `Alt-Left` and `Alt-Right` |
 | Zoom with the default viewport | `+` and `-` |
@@ -143,13 +154,28 @@ so that a hidden dialog cannot block keyboard input. TermGlide never answers yes
 a confirmation or submits prompt text. Sites that require those dialogs may need a
 desktop browser.
 
+### Click hints
+
+Try `h` on a page with links, buttons or text fields. Type the one or two letters next to
+the control you want. You can also use `Tab` or `Shift-Tab` to select a label, then `Enter`
+to click or `Alt-Enter` to open a web link in a new tab. Use `Backspace` to clear a prefix
+and `Esc` to cancel. Use `F6` while typing in a form.
+
+Hints mark up to 200 visible controls in the main document. They stay on a still image
+while the page runs. TermGlide checks that the original target still occupies that
+position before clicking. If the page has changed, press `h` again. Controls inside
+frames, closed shadow trees or a canvas may require a mouse.
+
+### Reader and links
+
 The reader wraps the main document’s rendered text to the terminal width. On a page with
 one substantial article, it tries to start at that article. Press `Home` to see earlier
 content, including menus. The reader keeps a snapshot
-of up to 128 KiB. Close and reopen the reader to refresh it after a page update. The link
+of up to 128 KiB. Use `j` and `k` to scroll a line, or `o` and `Enter` to jump to a
+heading. Press `Ctrl-R` to capture the latest text and keep your place when possible. The link
 picker examines the first 2,000 document links and lists up to 200 visible HTTP(S) destinations.
 Opening a link navigates the current tab to its URL. For buttons and script-driven controls,
-use the graphical page.
+use click hints or the mouse.
 Use `--renderer halfblock` or `--renderer cells` if your font lacks the block glyphs.
 
 ## Automation

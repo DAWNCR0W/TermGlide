@@ -3,6 +3,9 @@
 //! This is a test-owned semantic/keyboard fixture, not a full audit of native OS screen-reader
 //! speech, platform accessibility APIs, or assistive-technology compatibility.
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -709,18 +712,8 @@ impl LoopbackFixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let origin = Url::parse(&format!("http://{address}/"))?;
-        let (shutdown, mut receiver) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut receiver => return Ok(()),
-                    accepted = listener.accept() => {
-                        let (stream, _) = accepted?;
-                        serve_connection(stream).await?;
-                    }
-                }
-            }
-        });
+        let (shutdown, receiver) = oneshot::channel();
+        let task = tokio::spawn(loopback::serve(listener, receiver, serve_connection));
         Ok(Self {
             origin,
             shutdown: Some(shutdown),

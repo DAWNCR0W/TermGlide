@@ -2,6 +2,23 @@
 
 All notable changes to TermGlide are recorded here. The project follows Semantic Versioning.
 
+## Unreleased
+
+### Added
+
+- Press `h` or `F6` to click visible controls by typing short labels. Use `Tab` and
+  `Alt-Enter` to open a highlighted web link in another tab.
+- Select the current web address with `Ctrl-L` and recall this tab's earlier URLs
+  with the arrow keys. Use `g` for an empty address field.
+- Jump between headings in the reader, browse the outline with `o`, and refresh
+  text in place with `Ctrl-R`. Search highlights the selected phrase across wrapped lines.
+- Select a browser with the `TERMGLIDE_BROWSER` environment variable.
+
+### Fixed
+
+- Closing a child tab returns to its live opener. Tab titles update after navigation
+  and the command palette prioritizes contiguous search phrases.
+
 ## [1.2.0] - 2026-12-29
 
 ### Added

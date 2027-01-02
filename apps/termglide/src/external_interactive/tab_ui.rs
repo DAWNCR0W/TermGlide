@@ -20,6 +20,7 @@ pub(super) enum Command {
     Address,
     Reader,
     Links,
+    Hints,
     Back,
     Forward,
     Reload,
@@ -256,6 +257,12 @@ impl Palette {
             (Address, "Open address", "Ctrl+L", "주소 검색"),
             (Reader, "Read page", "F2", "읽기 본문"),
             (Links, "Browse links", "F3", "링크"),
+            (
+                Hints,
+                "Show click hints",
+                "F6",
+                "keyboard hints 버튼 클릭 힌트",
+            ),
             (Back, "Go back", "[", "뒤로"),
             (Forward, "Go forward", "]", "앞으로"),
             (Reload, "Reload", "Ctrl+R", "새로고침"),
@@ -287,6 +294,20 @@ impl Palette {
             {
                 self.visible.push(index);
             }
+        }
+        // Keep the default order for equal scores. "Chapter B" must prefer
+        // that phrase over the B in "Tab 1" and a separate "Chapter A".
+        if !query.is_empty() {
+            self.visible.sort_by_key(|&index| {
+                let search = &self.items[index].search;
+                if search.starts_with(&query) {
+                    0
+                } else if search.contains(&query) {
+                    1
+                } else {
+                    2
+                }
+            });
         }
         self.selected = 0;
     }
@@ -490,6 +511,22 @@ mod tests {
         assert!(out.starts_with(b"\x1b[24;1H"));
         assert!(out.ends_with(b"[+]\x1b[0m"));
         Ok(())
+    }
+
+    #[test]
+    fn a_contiguous_title_beats_independent_tab_and_title_matches() {
+        let mut palette = Palette::new(&["Chapter A".into(), "Chapter B".into()], 0, false);
+        palette.input(&InputEvent::Paste("chapter b".into()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Switch(1))
+        ));
+        let mut palette = Palette::new(&["Close document".into()], 0, false);
+        palette.input(&InputEvent::Paste("close".into()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Close)
+        ));
     }
 
     #[test]

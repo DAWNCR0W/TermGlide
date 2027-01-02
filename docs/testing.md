@@ -15,7 +15,7 @@ cargo build --locked --release -p termglide
 The integration tests use local loopback fixtures. Tests that require Chrome return without running
 when no executable is discovered, so a green test command alone does not prove browser readiness.
 
-Both Ubuntu jobs run `bash .github/scripts/check-chrome.sh` to require working Chrome.
+Both Ubuntu jobs and Windows quality run `bash .github/scripts/check-chrome.sh` to require working Chrome.
 A cold-start timeout gets one more attempt with a new temporary profile. Other startup
 errors stop immediately. The tests themselves run once. The Chrome integration check
 is required for promotion to main. On macOS run `bash .github/scripts/test-sign-macos.sh`

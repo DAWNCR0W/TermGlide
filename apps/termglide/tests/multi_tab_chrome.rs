@@ -186,6 +186,32 @@ async fn live_tabs_preserve_the_dom_reader_search_and_restore_closed_urls() -> T
 }
 
 #[tokio::test]
+async fn closing_a_new_tab_restores_its_opener_even_with_unrelated_tabs() -> TestResult {
+    let mut events = Vec::new();
+    events.extend(ctrl('t'));
+    events.push(input(InputEvent::Paste(data_url("<p>Other tab</p>"))));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(alt('1'));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.extend(ctrl('t'));
+    events.push(input(InputEvent::Paste(data_url("<p>Child tab</p>"))));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.extend(ctrl('w'));
+    events.push(InteractiveEvent::Quit);
+
+    let Some(ansi) = run_fixture("<p>Return here</p>", stream::iter(events)).await? else {
+        return Ok(());
+    };
+    let (_, after_child) = ansi.split_once("Child tab").ok_or("child did not open")?;
+    assert!(
+        after_child.contains("Return here"),
+        "opener's reader was lost"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn closing_the_only_tab_ends_the_session() -> TestResult {
     // No explicit Quit event. A runner that merely ignores Ctrl+W returns EndOfInput.
     run_fixture(
