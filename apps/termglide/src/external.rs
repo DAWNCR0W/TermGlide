@@ -136,6 +136,8 @@ impl fmt::Display for ExternalOutputKind {
 /// Errors at the application-owned external-engine boundary.
 #[derive(Debug, Error)]
 pub enum ExternalError {
+    #[error("browser operation cancelled")]
+    Cancelled,
     #[error("external Chrome output does not support {output}")]
     UnsupportedOutput { output: ExternalOutputKind },
     #[error("proxy bypass entries require an explicit proxy endpoint")]
@@ -232,7 +234,7 @@ pub async fn render_for_output(
     request: ExternalRenderRequest,
     output: ExternalOutputKind,
 ) -> Result<ExternalRenderedPage, ExternalError> {
-    render_when_ready(request, output, None).await
+    render_when_ready(request, output, None, &Cancellation::new()).await
 }
 
 /// Optionally wait for a visible element after the page's initial load.
@@ -240,6 +242,7 @@ pub async fn render_when_ready(
     request: ExternalRenderRequest,
     output: ExternalOutputKind,
     wait: Option<&SelectorWait>,
+    cancel: &Cancellation,
 ) -> Result<ExternalRenderedPage, ExternalError> {
     if let Some(wait) = wait {
         wait.validate()?;
@@ -252,13 +255,13 @@ pub async fn render_when_ready(
         )?;
     }
     let options = launch_options_for(&request)?;
-    let process = launch_process(options).await?;
+    let process = launch_process(options, cancel).await?;
     let endpoint = process.endpoint().websocket_url();
 
     let CdpRenderOutcome {
         operation,
         close_error,
-    } = render_via_cdp(&endpoint, &request, output, wait).await;
+    } = render_via_cdp(&endpoint, &request, output, wait, cancel).await;
     let browser_shutdown = shutdown_process(process).await.err();
     finish_with_cleanup(operation, cleanup_error(close_error, browser_shutdown))
 }
@@ -283,11 +286,19 @@ pub async fn discover(executable_override: Option<PathBuf>) -> Result<PathBuf, E
 pub async fn diagnose(
     executable_override: Option<PathBuf>,
 ) -> Result<ExternalEngineDiagnostic, ExternalError> {
+    diagnose_controlled(executable_override, &Cancellation::new()).await
+}
+
+/// Run the same isolated diagnostic but let the caller stop a pending launch.
+pub async fn diagnose_controlled(
+    executable_override: Option<PathBuf>,
+    cancel: &Cancellation,
+) -> Result<ExternalEngineDiagnostic, ExternalError> {
     let executable = discover(executable_override).await?;
     let mut options = ExternalEngineLaunchOptions::new(Url::parse("about:blank")?);
     options.executable_override = Some(executable.clone());
 
-    let process = match launch_process(options).await {
+    let process = match launch_process(options, cancel).await {
         Ok(process) => process,
         Err(error) => {
             return Ok(ExternalEngineDiagnostic::Unhealthy { executable, error });
@@ -295,7 +306,10 @@ pub async fn diagnose(
     };
     let executable = process.executable_path().to_path_buf();
     let endpoint = process.endpoint().websocket_url();
-    let (operation, close_error) = diagnose_via_cdp(&endpoint).await;
+    let (operation, close_error) = tokio::select! {
+        _=cancel.cancelled()=>(Err(ExternalError::Cancelled),None),
+        result=diagnose_via_cdp(&endpoint)=>result,
+    };
     let browser_shutdown = shutdown_process(process).await.err();
     match finish_with_cleanup(operation, cleanup_error(close_error, browser_shutdown)) {
         Ok(browser) => Ok(ExternalEngineDiagnostic::Ready {
@@ -339,10 +353,11 @@ pub(crate) fn launch_options_for(
 }
 
 /// Launches a previously validated isolated engine policy on Tokio's blocking worker pool.
-pub(crate) async fn launch_process(
+async fn launch_process(
     options: ExternalEngineLaunchOptions,
+    cancel: &Cancellation,
 ) -> Result<ExternalEngineProcess, ExternalError> {
-    let cancellation = Cancellation::new();
+    let cancellation = cancel.clone();
     tokio::task::spawn_blocking(move || launch_external_engine(&options, &cancellation))
         .await
         .map_err(|source| ExternalError::BlockingTask(source.to_string()))?
@@ -364,8 +379,13 @@ async fn render_via_cdp(
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
     wait: Option<&SelectorWait>,
+    cancel: &Cancellation,
 ) -> CdpRenderOutcome {
-    let mut session = match CdpSession::connect(endpoint, CdpLimits::default()).await {
+    let connection = tokio::select! {
+        _=cancel.cancelled()=>return CdpRenderOutcome{operation:Err(ExternalError::Cancelled),close_error:None},
+        result=CdpSession::connect(endpoint,CdpLimits::default())=>result,
+    };
+    let mut session = match connection {
         Ok(session) => session,
         Err(error) => {
             return CdpRenderOutcome {
@@ -375,7 +395,10 @@ async fn render_via_cdp(
         }
     };
 
-    let operation = render_connected_session(&mut session, request, output, wait).await;
+    let operation = tokio::select! {
+        _=cancel.cancelled()=>Err(ExternalError::Cancelled),
+        result=render_connected_session(&mut session, request, output, wait)=>result,
+    };
     let close_error = session.close().await.err();
     CdpRenderOutcome {
         operation,

@@ -283,6 +283,8 @@ impl FromStr for ByteSize {
 
 #[derive(Debug, Error)]
 enum AppError {
+    #[error("interrupted")]
+    Interrupted(tg_platform::ShutdownReason),
     #[error("configuration failed: {0}")]
     Config(#[from] ConfigError),
     #[error("platform initialization failed: {0}")]
@@ -326,6 +328,9 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
+            Self::Interrupted(tg_platform::ShutdownReason::Interrupt) => 130,
+            Self::Interrupted(tg_platform::ShutdownReason::Terminate) => 143,
+            Self::Interrupted(tg_platform::ShutdownReason::Hangup) => 129,
             Self::Config(_)
             | Self::InvalidScale
             | Self::DataLimit
@@ -457,20 +462,48 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         return Err(AppError::FpsRequiresTerminal);
     }
     let runtime = runtime_options(&cli)?;
-    if matches!(cli.command, Some(Command::Doctor)) {
-        return print_doctor(&cli, &runtime).await;
+    let cancellation = Cancellation::new();
+    if is_interactive_request(&cli) {
+        return run_chrome(&cli, &runtime, &cancellation).await;
     }
-    run_chrome(&cli, &runtime).await
+
+    // Signal handling belongs to the executable. Wait for browser shutdown and
+    // private profile removal before returning a conventional signal exit code.
+    let operation = async {
+        if matches!(cli.command, Some(Command::Doctor)) {
+            print_doctor(&cli, &runtime, &cancellation).await
+        } else {
+            run_chrome(&cli, &runtime, &cancellation).await
+        }
+    };
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        signal=tg_platform::shutdown_signal()=>{
+            let Ok(reason)=signal else {return operation.await};
+            cancellation.cancel();
+            match operation.await {
+                Ok(())|Err(AppError::External(external::ExternalError::Cancelled |
+                    external::ExternalError::Engine(tg_browser::ExternalEngineError::Cancelled))) => Err(AppError::Interrupted(reason)),
+                Err(e)=>Err(e),
+            }
+        }
+        result=&mut operation=>result,
+    }
 }
 
-async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError> {
+async fn run_chrome(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
     let target = command_target(cli, &runtime.config)?;
     if is_interactive_request(cli) {
         let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
         let request = external_request(cli, runtime, &target, runtime.graphics, true);
         external_interactive::run_terminal_with_options(
             request,
-            &Cancellation::new(),
+            cancellation,
             external_interactive::ExternalInteractiveLimits::default(),
             external_interactive::InteractiveOptions {
                 search_template: runtime.config.browser.default_search.clone(),
@@ -506,8 +539,12 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
         request,
         graphics.map_or(output, external::ExternalOutputKind::Graphics),
         wait.as_ref(),
+        cancellation,
     )
     .await?;
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
     dispatch_external_output(cli, &page, runtime.limits.max_bytes)
 }
 
@@ -945,9 +982,11 @@ fn dispatch_external_output(
 
 fn write_stdout(bytes: &[u8]) -> Result<(), AppError> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(bytes)?;
-    stdout.flush()?;
-    Ok(())
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn write_json_stdout<T: Serialize>(value: &T, maximum: usize) -> Result<(), AppError> {
@@ -981,7 +1020,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError> {
+async fn print_doctor(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
     #[derive(Serialize)]
     struct Doctor<'a> {
         version: &'a str,
@@ -1002,12 +1045,18 @@ async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppErro
             None if runtime.hybrid => "hybrid".to_owned(),
             None => format!("{:?}", runtime.backend).to_ascii_lowercase(),
         },
-        external_chrome: doctor_external_chrome(cli.browser_executable.clone()).await,
+        external_chrome: doctor_external_chrome(cli.browser_executable.clone(), cancellation).await,
     };
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
     write_json_stdout(&report, runtime.limits.max_bytes)
 }
 
-async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> ExternalChromeDoctor {
+async fn doctor_external_chrome(
+    executable_override: Option<PathBuf>,
+    cancellation: &Cancellation,
+) -> ExternalChromeDoctor {
     let requested_executable = executable_override
         .as_ref()
         .map(|path| path.display().to_string())
@@ -1016,7 +1065,7 @@ async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> Externa
                 .filter(|p| !p.is_empty())
                 .map(|p| p.to_string_lossy().into_owned())
         });
-    let diagnostic = external::diagnose(executable_override).await;
+    let diagnostic = external::diagnose_controlled(executable_override, cancellation).await;
     external_chrome_doctor_report(requested_executable, diagnostic)
 }
 
