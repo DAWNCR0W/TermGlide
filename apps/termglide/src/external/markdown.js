@@ -1,6 +1,6 @@
 // A bounded, read-only conversion of the main document. Emit text and safe
 // web destinations. Never copy raw HTML, remote image embeds or form values.
-function (limit) {
+function (scope, limit) {
     const rejected = new Set(['script','style','noscript','template','iframe','object','embed',
         'canvas','input','textarea','select','option','datalist','svg','audio','video']);
     const blocks = new Set(['p','div','section','article','header','footer','main','aside',
@@ -139,7 +139,8 @@ function (limit) {
         return blocks.has(tag) ? block(content) : content;
     }
     try {
-        const text = document.body ? render(document.body,0,false).trim().toWellFormed() : '';
+        const root = scope === document ? document.body : scope;
+        const text = root ? render(root,0,false).trim().toWellFormed() : '';
         return {text: text ? text+'\n' : '', clipped:false};
     } catch (error) {
         if (error!==overflow) throw error;

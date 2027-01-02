@@ -107,3 +107,40 @@ async fn evaluate_in(
     }
     Ok(result["result"].take())
 }
+
+pub(crate) const FIRST_VISIBLE: &str = r#"function (selector) {
+    const nodes=document.querySelectorAll(selector);
+    for (let i=0; i<nodes.length && i<4096; i++) {
+        const element=nodes[i];
+        if (!element.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) continue;
+        const box=element.getBoundingClientRect();
+        if (box.width>0 && box.height>0) return element;
+    }
+    return null;
+}"#;
+
+/// Use the same visibility check for readiness and extraction. If a dynamic
+/// page removes the selected root, never broaden the dump to the entire page.
+pub(crate) async fn scoped(
+    page: &mut CdpTargetSession<'_>,
+    selector: Option<&str>,
+    function: &str,
+    argument: Value,
+) -> Result<Value, CdpError> {
+    let script = format!(
+        r#"function(args) {{
+        const root=args.selector ? ({FIRST_VISIBLE})(args.selector) : document;
+        return root ? ({function})(root,args.argument) : null;
+    }}"#
+    );
+    let value = call(
+        page,
+        &script,
+        json!({"selector":selector,"argument":argument}),
+    )
+    .await?;
+    if value.is_null() {
+        return Err(CdpError::InvalidResponse("selected element disappeared"));
+    }
+    Ok(value)
+}

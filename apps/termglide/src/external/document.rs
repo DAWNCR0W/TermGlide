@@ -12,29 +12,20 @@ use super::ExternalError;
 #[derive(Debug, Clone)]
 pub struct SelectorWait {
     pub selector: String,
+    /// Optional extraction root for structured dumps.
+    pub scope: Option<String>,
     pub timeout: Duration,
 }
 
-const VISIBLE: &str = r#"function (selector) {
-    let nodes;
-    try { nodes = document.querySelectorAll(selector); }
-    catch { return 'invalid'; }
-    for (let i=0; i<nodes.length && i<4096; i++) {
-        const element = nodes[i];
-        if (!element.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})) continue;
-        const box = element.getBoundingClientRect();
-        if (box.width>0 && box.height>0) return 'ready';
-    }
-    return 'pending';
-}"#;
-
 impl SelectorWait {
     pub(super) fn validate(&self) -> Result<(), ExternalError> {
-        if self.selector.trim().is_empty()
-            || self.selector.len() > 2048
-            || self.selector.chars().any(char::is_control)
-        {
-            return Err(ExternalError::InvalidSelector);
+        for selector in std::iter::once(self.selector.as_str()).chain(self.scope.as_deref()) {
+            if selector.trim().is_empty()
+                || selector.len() > 2048
+                || selector.chars().any(char::is_control)
+            {
+                return Err(ExternalError::InvalidSelector);
+            }
         }
         if self.timeout < Duration::from_millis(1) || self.timeout > Duration::from_secs(120) {
             return Err(ExternalError::InvalidWaitTimeout);
@@ -43,10 +34,25 @@ impl SelectorWait {
     }
 
     pub(super) async fn wait(&self, page: &mut CdpTargetSession<'_>) -> Result<(), ExternalError> {
+        let script = format!(
+            r#"function(selectors) {{
+            const first = {};
+            try {{ return selectors.map(first).every(Boolean) ? 'ready' : 'pending'; }}
+            catch {{ return 'invalid'; }}
+        }}"#,
+            crate::isolated::FIRST_VISIBLE
+        );
+        let selectors = if let Some(scope) = &self.scope
+            && *scope != self.selector
+        {
+            json!([self.selector, scope])
+        } else {
+            json!([self.selector])
+        };
         let deadline = tokio::time::timeout(self.timeout, async {
             let mut delay = Duration::from_millis(30);
             loop {
-                let state = crate::isolated::call(page, VISIBLE, json!(self.selector)).await;
+                let state = crate::isolated::call(page, &script, selectors.clone()).await;
                 match state {
                     Ok(value) => match value.as_str() {
                         Some("ready") => return Ok(()),
@@ -129,12 +135,42 @@ pub(super) async fn inspect(
     Ok(info)
 }
 
+pub(super) async fn fragment(
+    page: &mut CdpTargetSession<'_>,
+    selector: &str,
+    maximum: usize,
+    dom: bool,
+) -> Result<String, ExternalError> {
+    let script = r#"function(root, options) {
+        const text=options.dom ? root.outerHTML : root.innerText || '';
+        return text.length>options.limit ? {clipped:true} : {text:text.toWellFormed(),clipped:false};
+    }"#;
+    let result = crate::isolated::scoped(
+        page,
+        Some(selector),
+        script,
+        json!({"dom":dom,"limit":maximum}),
+    )
+    .await?;
+    if result["clipped"] == true {
+        return Err(ExternalError::TextOutputLimit { maximum });
+    }
+    let text = result["text"].as_str().ok_or(ExternalError::MissingText)?;
+    if dom {
+        Ok(text.to_owned())
+    } else {
+        super::bounded_text(text, false, maximum, false)
+    }
+}
+
 pub(super) async fn markdown(
     page: &mut CdpTargetSession<'_>,
+    scope: Option<&str>,
     maximum: usize,
 ) -> Result<String, ExternalError> {
     let maximum = maximum.min(1024 * 1024);
-    let value = crate::isolated::call(page, include_str!("markdown.js"), json!(maximum)).await?;
+    let value =
+        crate::isolated::scoped(page, scope, include_str!("markdown.js"), json!(maximum)).await?;
     if value["clipped"]
         .as_bool()
         .ok_or(ExternalError::MissingText)?
@@ -153,6 +189,7 @@ mod tests {
         for invalid in ["", "    ", "\x1b[31m", &"é".repeat(1025)] {
             let wait = SelectorWait {
                 selector: invalid.into(),
+                scope: None,
                 timeout: Duration::from_secs(1),
             };
             assert!(matches!(
@@ -162,6 +199,7 @@ mod tests {
         }
         let mut wait = SelectorWait {
             selector: "#ready".into(),
+            scope: None,
             timeout: Duration::ZERO,
         };
         assert!(matches!(

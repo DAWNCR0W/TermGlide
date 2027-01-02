@@ -453,6 +453,7 @@ async fn render_connected_session(
         page
     };
 
+    let scope = wait.and_then(|options| options.scope.as_deref());
     let mut rendered = ExternalRenderedPage {
         target: request.target.clone(),
         browser,
@@ -473,23 +474,30 @@ async fn render_connected_session(
             rendered.page = Some(document::inspect(&mut page).await?);
         }
         ExternalOutputKind::DumpLinks => {
-            rendered.links = Some(crate::links::Links::extract(&mut page).await?);
+            rendered.links = Some(crate::links::Links::extract(&mut page, scope).await?);
         }
         ExternalOutputKind::DumpMarkdown => {
-            rendered.text = Some(document::markdown(&mut page, request.limits.max_bytes).await?);
+            rendered.text =
+                Some(document::markdown(&mut page, scope, request.limits.max_bytes).await?);
         }
         ExternalOutputKind::DumpDom => {
-            let root_node_id = page.dom_get_document().await?;
-            let outer_html = page.dom_get_outer_html(root_node_id).await?;
+            let outer_html = if let Some(selector) = scope {
+                document::fragment(&mut page, selector, request.limits.max_bytes, true).await?
+            } else {
+                let root_node_id = page.dom_get_document().await?;
+                page.dom_get_outer_html(root_node_id).await?
+            };
             validate_dom_output(request, &outer_html)?;
             rendered.outer_html = Some(outer_html);
         }
         ExternalOutputKind::DumpText => {
-            rendered.text = Some(
+            rendered.text = Some(if let Some(selector) = scope {
+                document::fragment(&mut page, selector, request.limits.max_bytes, false).await?
+            } else {
                 visible_text(&mut page, request.limits.max_bytes, false)
                     .await?
-                    .text,
-            );
+                    .text
+            });
         }
         ExternalOutputKind::DumpAccessibility => {
             page.accessibility_enable().await?;

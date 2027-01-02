@@ -160,6 +160,20 @@ fn run_ready_checks(executable: &Path, temp_root: &Path) -> TestResult {
         parsed,
         serde_json::json!([{"label":"한글","origin":"https://example.com","url":"https://example.com/guide"}])
     );
+    let mut selected = chrome_command(temp_root, executable);
+    selected.args([
+        "dump",
+        "--format",
+        "text",
+        "--select",
+        ".ready",
+        "--wait-for",
+        "body",
+        &url,
+    ]);
+    let element = run_bounded_child(selected, "selected visible text")?;
+    require_success(&element, "selected visible text")?;
+    assert_eq!(std::str::from_utf8(&element.stdout.bytes)?, "한글");
     for (selector, error) in [
         ("[", "valid nonempty CSS selector"),
         ("#absent", "no visible element"),

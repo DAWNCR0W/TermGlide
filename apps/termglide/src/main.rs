@@ -123,6 +123,9 @@ enum Command {
         /// Output format
         #[arg(long, value_enum, default_value = "dom")]
         format: DumpFormat,
+        /// Extract the first visible matching element (DOM, text, Markdown or links)
+        #[arg(long, value_name = "CSS")]
+        select: Option<String>,
         /// URL or search phrase
         url_or_query: String,
     },
@@ -315,7 +318,9 @@ enum AppError {
     DemoWithCommand,
     #[error("--wait-for requires a noninteractive page output")]
     WaitNeedsOutput,
-    #[error("--wait-timeout-ms requires --wait-for")]
+    #[error("--select supports DOM, text, Markdown and links")]
+    UnsupportedScope,
+    #[error("--wait-timeout-ms requires --wait-for or --select")]
     MissingSelector,
     #[error("--full-page requires snapshot --format png")]
     FullPageRequiresPng,
@@ -338,6 +343,7 @@ impl AppError {
             | Self::FpsRequiresTerminal
             | Self::DemoWithCommand
             | Self::WaitNeedsOutput
+            | Self::UnsupportedScope
             | Self::MissingSelector
             | Self::FullPageRequiresPng
             | Self::OutputLimit { .. }
@@ -430,7 +436,24 @@ async fn main() -> ExitCode {
     }
 }
 
+fn selected_element(cli: &Cli) -> Option<&str> {
+    match &cli.command {
+        Some(Command::Dump { select, .. }) => select.as_deref(),
+        _ => None,
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if matches!(
+        cli.command,
+        Some(Command::Dump {
+            format: DumpFormat::Accessibility | DumpFormat::Cells,
+            select: Some(_),
+            ..
+        })
+    ) {
+        return Err(AppError::UnsupportedScope);
+    }
     if matches!(
         cli.command,
         Some(Command::Snapshot {
@@ -441,7 +464,7 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     ) {
         return Err(AppError::FullPageRequiresPng);
     }
-    if cli.wait_timeout_ms.is_some() && cli.wait_for.is_none() {
+    if cli.wait_timeout_ms.is_some() && cli.wait_for.is_none() && selected_element(&cli).is_none() {
         return Err(AppError::MissingSelector);
     }
     if cli.wait_for.is_some()
@@ -528,11 +551,14 @@ async fn run_chrome(
         _ => None,
     };
     let request = external_request(cli, runtime, &target, graphics, false);
+    let scope = selected_element(cli);
     let wait = cli
         .wait_for
-        .as_ref()
+        .as_deref()
+        .or(scope)
         .map(|selector| external::SelectorWait {
-            selector: selector.clone(),
+            selector: selector.to_owned(),
+            scope: scope.map(str::to_owned),
             timeout: std::time::Duration::from_millis(cli.wait_timeout_ms.unwrap_or(10_000)),
         });
     let page = external::render_when_ready(
@@ -767,13 +793,20 @@ fn external_request(
 ) -> external::ExternalRenderRequest {
     let viewport = cli.viewport.map_or_else(
         || {
-            if matches!(
-                cli.command,
-                Some(Command::Snapshot {
-                    format: SnapshotFormat::Png,
-                    ..
-                })
-            ) {
+            // Document extraction should see a normal desktop layout, not the
+            // much smaller cell sampling grid used by a one-shot terminal render.
+            if !interactive
+                && matches!(
+                    external_output_kind(cli),
+                    external::ExternalOutputKind::Inspect
+                        | external::ExternalOutputKind::SnapshotPng { .. }
+                        | external::ExternalOutputKind::DumpText
+                        | external::ExternalOutputKind::DumpLinks
+                        | external::ExternalOutputKind::DumpMarkdown
+                        | external::ExternalOutputKind::DumpDom
+                        | external::ExternalOutputKind::DumpAccessibility
+                )
+            {
                 return ExternalViewportPlan {
                     viewport: ViewportArgument {
                         width: 1280,
