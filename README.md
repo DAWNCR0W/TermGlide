@@ -30,6 +30,11 @@ termglide https://example.com --tab https://github.com/DAWNCR0W/TermGlide
 Press `Ctrl-N` to load the second tab. Press `r` to read the README, `/` to find a phrase,
 and `Esc` to return to graphics. Press `Ctrl-K` to find a tab or command by name.
 
+To try a source build without visiting a site, run `termglide --demo` or press
+`F7` at the starting prompt. Press `h`, then type the yellow label beside
+**Change sky**. The page, landscape and interaction are built in. Opening a link
+to GitHub needs a connection.
+
 ## Choose a renderer
 
 | Mode | What appears in the terminal |
@@ -102,7 +107,7 @@ state, the address draft, zoom and reading position. Closing a tab discards its 
 state. When you close a tab opened from another page, you return to its opener if it is
 still loaded. Reopening a closed URL starts a fresh navigation. Closing the last tab exits.
 
-### Managing background tabs
+### Animation and background tabs
 
 Automatic repainting tracks input at full speed for a short burst and then limits
 passive animation to about 30 updates per second. A static page needs no repaint timer
@@ -139,6 +144,7 @@ is discarded when the field closes. TermGlide keeps file paths and data URLs out
 | Start a new address or search | `g` |
 | Select the current address | `Ctrl-L` |
 | Click a visible control | `h` or `F6`, then type the label |
+| Find text on the graphical page | `Ctrl-F`, type a phrase, then `Enter`. Use `Down` and `Up` to step through matches |
 | Open a readable snapshot | `r` or `F2` |
 | Search the snapshot | `/`, type a query, then `Enter`. Use `n` and `N` to cycle through hits |
 | Navigate reader sections | `o` for the outline, or `Tab` and `Shift-Tab` to jump between headings |
@@ -150,6 +156,7 @@ is discarded when the field closes. TermGlide keeps file paths and data URLs out
 | Move focus and activate | `Tab`, `Shift-Tab` and `Enter` |
 | Scroll | Arrows, Page Up, Page Down or the mouse wheel |
 | Show help or close a panel | `?` or `F1` for help, `Esc` to close |
+| Try the offline demo | `F7` |
 | Quit | `Ctrl-C` |
 
 When an editable field has focus, printable shortcuts go to the page. Use the function keys
@@ -159,6 +166,15 @@ TermGlide dismisses JavaScript alerts, confirmations and prompts
 so that a hidden dialog cannot block keyboard input. TermGlide never answers yes to
 a confirmation or submits prompt text. Sites that require those dialogs may need a
 desktop browser.
+
+### Find on the page
+
+`Ctrl-F` searches rendered text in the main document, including phrases that span
+inline tags. Press `Enter` for the next match or `Up` for the previous one.
+`Ctrl-A` selects the query. `Esc` removes the highlight and resumes live updates
+at the new scroll position. The field accepts up to 256 UTF-8 bytes. A `+` after the
+match count means the scan stopped at a limit of 16,000 text nodes, 524,288 UTF-16
+units or 2,000 matches. Search skips typed form values and editable content.
 
 ### Click hints
 

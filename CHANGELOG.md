@@ -6,6 +6,9 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Search the graphical page with `Ctrl-F`, including words across inline tags.
+- Open a built-in offline demo with `--demo` or `F7`. Use the local command menu
+  before launching Chrome.
 - Coalesce automatic redraws to the newest available frame. Use `--max-fps` to set
   an interactive update budget for animations.
 - Press `h` or `F6` to click visible controls by typing short labels. Use `Tab` and
@@ -18,6 +21,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Measure terminal text and read page content in an isolated execution context so
+  site-specific replacements for DOM methods do not break the renderer.
 - Closing a child tab returns to its live opener. Tab titles update after navigation
   and the command palette prioritizes contiguous search phrases.
 
