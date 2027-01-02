@@ -48,15 +48,17 @@ const MEASURE: &str = r#"(() => {
         let transformed = false;
         for (let p = el, depth = 0; p && depth < 64; p = p.parentElement, depth++) {
             const s = style(p);
-            if (s.backgroundImage !== 'none' || s.opacity !== '1' || s.filter !== 'none' ||
+            // A fully opaque descendant already covers its ancestor's image.
+            if ((opacity < 1 && s.backgroundImage !== 'none') || s.opacity !== '1' || s.filter !== 'none' ||
                 s.mixBlendMode !== 'normal' || s.clipPath !== 'none' ||
                 s.maskImage !== 'none' || s.webkitTextSecurity !== 'none' ||
                 s.clip !== 'auto' || s.webkitLineClamp !== 'none' || !axisAligned(s)) return null;
             // Placeholder padding and canvas metrics are in untransformed CSS pixels.
             transformed ||= s.transform !== 'none' || s.scale !== 'none';
             if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
-                // Preserve the browser's own truncation indicators.
-                if (s.textOverflow !== 'clip') return null;
+                // Many menus request ellipsis for every item. Preserve the
+                // browser's indicator only where text actually overflows.
+                if (s.textOverflow !== 'clip' && p.scrollWidth > p.clientWidth) return null;
                 const box = p.getBoundingClientRect();
                 const sx = box.width / p.offsetWidth, sy = box.height / p.offsetHeight;
                 if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx <= 0 || sy <= 0) return null;
@@ -517,7 +519,12 @@ mod tests {
             <div class=cover style="top:200px;left:calc(315px + 7ch);pointer-events:none"></div>
             <div style="top:260px;left:315px">StartHiddenEnd</div>
             <div class=cover style="top:260px;left:calc(315px + 5ch);width:6ch;pointer-events:none"></div>
-            <div style="top:315px;left:315px">VisiblePlain</div>"#;
+            <div style="top:315px;left:315px">VisiblePlain</div>
+            <div style="top:355px;left:315px;width:13ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">FitsLabel</div>
+            <div style="top:355px;left:535px;width:6ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">LongVisibleSecret</div>
+            <div style="top:395px;left:315px;background:linear-gradient(red,blue);padding:4px">
+              <span style="background:white;color:black">Opaque</span><span>Gradient</span>
+            </div>"#;
         let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -543,6 +550,14 @@ mod tests {
             "Scaled" | "Individual" | "TooWide"
         ) || r.text.contains("Clamped")));
         assert!(layer.runs.iter().any(|r| r.text == "Search"));
+        assert!(layer.runs.iter().any(|r| r.text == "FitsLabel"));
+        assert!(layer.runs.iter().any(|r| r.text == "Opaque"));
+        assert!(
+            !layer
+                .runs
+                .iter()
+                .any(|r| r.text.contains("Secret") || r.text.contains("Gradient"))
+        );
         let png = page.capture_screenshot().await?;
         cdp.close().await?;
         engine.shutdown()?;
