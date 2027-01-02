@@ -80,6 +80,9 @@ struct Cli {
     /// Pause page tasks in background tabs until you return (interactive only)
     #[arg(long)]
     freeze_background: bool,
+    /// Limit automatic animation redraws to 1–120 frames per second (interactive only)
+    #[arg(long, value_name = "FPS", value_parser = clap::value_parser!(u16).range(1..=120))]
+    max_fps: Option<u16>,
     /// Open an additional tab (repeat up to 15 times, interactive only)
     #[arg(long, value_name = "URL_OR_QUERY")]
     tab: Vec<String>,
@@ -286,6 +289,8 @@ enum AppError {
     TabsRequireTerminal,
     #[error("--freeze-background requires an interactive terminal")]
     FreezeRequiresTerminal,
+    #[error("--max-fps requires an interactive terminal")]
+    FpsRequiresTerminal,
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -297,6 +302,7 @@ impl AppError {
             | Self::InvalidScale
             | Self::DataLimit
             | Self::FreezeRequiresTerminal
+            | Self::FpsRequiresTerminal
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -385,6 +391,9 @@ async fn run(cli: Cli) -> Result<(), AppError> {
     if cli.freeze_background && !is_interactive_request(&cli) {
         return Err(AppError::FreezeRequiresTerminal);
     }
+    if cli.max_fps.is_some() && !is_interactive_request(&cli) {
+        return Err(AppError::FpsRequiresTerminal);
+    }
     let runtime = runtime_options(&cli)?;
     if matches!(cli.command, Some(Command::Doctor)) {
         return print_doctor(&cli, &runtime).await;
@@ -409,6 +418,7 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
                 custom_viewport: cli.viewport.is_some(),
                 initial_tabs,
                 freeze_background: cli.freeze_background,
+                max_fps: cli.max_fps,
             },
         )
         .await?;

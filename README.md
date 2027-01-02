@@ -104,6 +104,12 @@ still loaded. Reopening a closed URL starts a fresh navigation. Closing the last
 
 ### Managing background tabs
 
+Automatic repainting tracks input at full speed for a short burst and then limits
+passive animation to about 30 updates per second. A static page needs no repaint timer
+when the browser's frame stream is available. Use `--max-fps 12` on a slow connection
+or `--max-fps 60` for smoother animation. The range is 1–120. Direct input, resizes and
+local controls can draw immediately.
+
 By default Chrome keeps loaded tabs live. For long sessions, run
 `termglide --freeze-background https://example.com --tab https://example.org`.
 When you switch tabs, TermGlide asks Chrome to pause tasks in the background page.

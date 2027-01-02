@@ -56,6 +56,8 @@ pub struct InteractiveOptions {
     pub custom_viewport: bool,
     pub initial_tabs: Vec<String>,
     pub freeze_background: bool,
+    /// Cap passive redraws. The default responds at full speed to input.
+    pub max_fps: Option<u16>,
     pub hybrid: bool,
 }
 
@@ -68,6 +70,7 @@ impl Default for InteractiveOptions {
             custom_viewport: false,
             initial_tabs: Vec::new(),
             freeze_background: false,
+            max_fps: None,
             hybrid: false,
         }
     }
@@ -530,6 +533,7 @@ struct ExternalInteractiveState {
     native: Option<BandRenderer>,
     custom_viewport: bool,
     hints: Option<hints::Hints>,
+    pacing: live::Pacing,
     last_png: Option<String>,
     clear_image: bool,
 }
@@ -664,6 +668,7 @@ impl ExternalInteractiveState {
             default_density: layout_density,
             screen_rows: request.terminal_rows,
             hints: None,
+            pacing: live::Pacing::new(options.max_fps)?,
             last_png: None,
             clear_image: true,
             target,
@@ -980,6 +985,10 @@ where
         match action {
             Action::Quit => break ExternalInteractiveExitReason::Quit,
             Action::Render => {
+                let started = Instant::now();
+                let streamed = running
+                    .as_ref()
+                    .is_some_and(|engine| engine.feed.pending.is_some());
                 if let Some(engine) = running.as_mut()
                     && engine.feed.pending.is_none()
                     && engine.feed.active
@@ -996,6 +1005,7 @@ where
                 )
                 .await?;
                 if changed {
+                    state.pacing.painted(streamed.then_some(started));
                     increment(&mut frames_written)?;
                 }
                 refresh.painted(changed);
@@ -1020,7 +1030,9 @@ where
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
         engine.update_feed(live_terminal && visible).await?;
-        let deadline = if engine.feed.active {
+        let deadline = if engine.feed.pending.is_some() {
+            Some(state.pacing.next(Instant::now()))
+        } else if engine.feed.active {
             fallback_at
         } else {
             Some(refresh.deadline)
@@ -1035,7 +1047,7 @@ where
             message=engine.cdp.receive_event()=>{
                 match message {
                     Ok(event) if event.method=="Page.screencastFrame"=>{
-                        if engine.accept_frame(event).await? {
+                        if engine.accept_frame(event).await? && state.pacing.ready(Instant::now()) {
                             action=Action::Render;
                         }
                     }
@@ -1104,6 +1116,14 @@ where
                         }
                     );
                     if running.as_ref().is_some_and(|r| r.feed.active) {
+                        if !release {
+                            state.pacing.interacted(Instant::now());
+                            if let Some(engine) = running.as_mut() {
+                                // A queued picture predates this input. Wait for a fresh
+                                // frame, or the existing fallback capture if none arrives.
+                                engine.feed.pending = None;
+                            }
+                        }
                         // A few Chrome builds can accept a stream request but never
                         // deliver a frame. Keep input responsive in that case.
                         fallback_at

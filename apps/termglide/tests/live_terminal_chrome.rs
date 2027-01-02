@@ -211,6 +211,40 @@ fn kitty_background(frame: &str) -> Result<Option<[u8; 3]>, Box<dyn Error>> {
 }
 
 #[test]
+fn slow_frame_budget_still_displays_the_last_paint_and_accepts_input() -> Result<(), Box<dyn Error>>
+{
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let document = r#"<!doctype html><body style="font:22px monospace">
+        <p id="counter">Waiting</p>
+        <script>
+        document.onkeydown = event => {
+            const output = document.getElementById("counter");
+            if (event.key === "y") output.textContent = "Accepted";
+            if (event.key !== "x") return;
+            let index = 0;
+            function paint() {
+                output.textContent = "Frame " + (++index);
+                if (index < 12) requestAnimationFrame(paint);
+                else output.textContent = "Settled";
+            }
+            paint();
+        };
+        </script>"#;
+    let mut session = Session::open("hybrid", &browser, document, &["--max-fps", "2"])?;
+    session.until(b"Waiting")?;
+    session.input.write_all(b"x")?;
+    session.until(b"Settled")?;
+    session.input.write_all(b"y")?;
+    session.until(b"Accepted")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
 fn live_terminal_renders_and_repaints_then_restores_the_pty() -> Result<(), Box<dyn Error>> {
     let browser = match discover_external_engine(None) {
         Ok(path) => path,

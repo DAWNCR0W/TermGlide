@@ -6,6 +6,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Coalesce automatic redraws to the newest available frame. Use `--max-fps` to set
+  an interactive update budget for animations.
 - Press `h` or `F6` to click visible controls by typing short labels. Use `Tab` and
   `Alt-Enter` to open a highlighted web link in another tab.
 - Select the current web address with `Ctrl-L` and recall this tab's earlier URLs
