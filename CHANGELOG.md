@@ -34,6 +34,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Verify temporary directory removal after slow filesystem operations. Check
+  both browser directories during the same quiet period to reduce exit latency.
 - Keep hybrid text readable on 16-color and monochrome terminals. Let narrow
   runs of Korean text use nearby blank space. Match page colors to the nearest
   fixed 256-color cube entry or gray level.

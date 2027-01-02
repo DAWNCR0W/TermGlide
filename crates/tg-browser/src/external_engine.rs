@@ -1257,27 +1257,37 @@ fn remove_profile_dir(profile_dir: &Path) -> Result<(), ExternalEngineError> {
     )
 }
 
-fn remove_scratch_dir(scratch_dir: &Path) -> Result<(), ExternalEngineError> {
-    remove_temporary_directory_with(
-        scratch_dir,
-        PROFILE_CLEANUP_TIMEOUT,
-        PROFILE_CLEANUP_POLL_INTERVAL,
-        PROFILE_CLEANUP_SETTLE_INTERVAL,
-        TemporaryDirectoryCleanupContext {
-            remove_operation: "remove temporary browser scratch directory",
-            verify_operation: "verify temporary browser scratch directory removal",
-            absence_error: "temporary browser scratch directory did not remain absent during cleanup",
-        },
-        |path| fs::remove_dir_all(path),
-    )
+struct TemporaryDirectoryCleanupContext {
+    remove_operation: &'static str,
+    verify_operation: &'static str,
+    absence_error: &'static str,
 }
+
+const PROFILE_CLEANUP: TemporaryDirectoryCleanupContext = TemporaryDirectoryCleanupContext {
+    remove_operation: "remove temporary browser profile",
+    verify_operation: "verify temporary browser profile removal",
+    absence_error: "temporary browser profile did not remain absent during cleanup",
+};
+const SCRATCH_CLEANUP: TemporaryDirectoryCleanupContext = TemporaryDirectoryCleanupContext {
+    remove_operation: "remove temporary browser scratch directory",
+    verify_operation: "verify temporary browser scratch directory removal",
+    absence_error: "temporary browser scratch directory did not remain absent during cleanup",
+};
 
 fn remove_engine_directories(
     profile_dir: &Path,
     scratch_dir: &Path,
 ) -> Result<(), ExternalEngineError> {
-    let scratch_cleanup = remove_scratch_dir(scratch_dir);
-    let profile_cleanup = remove_profile_dir(profile_dir);
+    let [scratch_cleanup, profile_cleanup] = remove_directories_with(
+        [
+            (scratch_dir, SCRATCH_CLEANUP),
+            (profile_dir, PROFILE_CLEANUP),
+        ],
+        PROFILE_CLEANUP_TIMEOUT,
+        PROFILE_CLEANUP_POLL_INTERVAL,
+        PROFILE_CLEANUP_SETTLE_INTERVAL,
+        |path| fs::remove_dir_all(path),
+    );
     match (profile_cleanup, scratch_cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -1291,89 +1301,97 @@ fn remove_engine_directories(
     }
 }
 
-fn remove_profile_dir_with<F>(
+fn remove_profile_dir_with(
     profile_dir: &Path,
     timeout: Duration,
     poll_interval: Duration,
     settle_interval: Duration,
-    remove: F,
-) -> Result<(), ExternalEngineError>
-where
-    F: FnMut(&Path) -> io::Result<()>,
-{
-    remove_temporary_directory_with(
-        profile_dir,
+    remove: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), ExternalEngineError> {
+    let [result] = remove_directories_with(
+        [(profile_dir, PROFILE_CLEANUP)],
         timeout,
         poll_interval,
         settle_interval,
-        TemporaryDirectoryCleanupContext {
-            remove_operation: "remove temporary browser profile",
-            verify_operation: "verify temporary browser profile removal",
-            absence_error: "temporary browser profile did not remain absent during cleanup",
-        },
         remove,
-    )
+    );
+    result
 }
 
-struct TemporaryDirectoryCleanupContext {
-    remove_operation: &'static str,
-    verify_operation: &'static str,
-    absence_error: &'static str,
+#[derive(Default)]
+struct DirectorySweep {
+    started: Option<Instant>,
+    verifying: bool,
+    finished: bool,
 }
 
-fn remove_temporary_directory_with<F>(
-    directory: &Path,
+// Chromium helpers can briefly recreate either directory. Sweep both before
+// sleeping so the two independent absence checks can share one settle interval.
+fn remove_directories_with<const N: usize>(
+    directories: [(&Path, TemporaryDirectoryCleanupContext); N],
     timeout: Duration,
     poll_interval: Duration,
     settle_interval: Duration,
-    context: TemporaryDirectoryCleanupContext,
-    mut remove: F,
-) -> Result<(), ExternalEngineError>
-where
-    F: FnMut(&Path) -> io::Result<()>,
-{
-    let started = Instant::now();
-    // Chromium helpers can briefly recreate temporary data after the supervised parent exits. A
-    // second sweep must observe it missing after the settle interval before cleanup is complete.
-    let mut verify_absence = false;
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> [Result<(), ExternalEngineError>; N] {
+    let mut states: [DirectorySweep; N] = std::array::from_fn(|_| DirectorySweep::default());
+    let mut results = std::array::from_fn(|_| Ok(()));
     loop {
-        match remove(directory) {
-            Ok(()) => {
-                if settle_interval.is_zero() {
-                    return Ok(());
-                }
-                verify_absence = true;
-            }
-            Err(source) if source.kind() == ErrorKind::NotFound => {
-                if verify_absence || settle_interval.is_zero() {
-                    return Ok(());
-                }
-                verify_absence = true;
-            }
-            Err(source) => {
-                verify_absence = false;
-                let elapsed = started.elapsed();
-                if elapsed >= timeout {
-                    return Err(ExternalEngineError::Filesystem {
-                        operation: context.remove_operation,
-                        path: directory.to_path_buf(),
-                        source,
-                    });
-                }
-                thread::sleep(poll_interval.min(timeout.saturating_sub(elapsed)));
+        let mut wait = None;
+        for (index, (directory, context)) in directories.iter().enumerate() {
+            let state = &mut states[index];
+            if state.finished {
                 continue;
             }
+            let started = *state.started.get_or_insert_with(Instant::now);
+            let result = remove(directory);
+            let elapsed = started.elapsed();
+            let next = match result {
+                Err(source) if source.kind() != ErrorKind::NotFound => {
+                    if elapsed >= timeout {
+                        results[index] = Err(ExternalEngineError::Filesystem {
+                            operation: context.remove_operation,
+                            path: directory.to_path_buf(),
+                            source,
+                        });
+                        state.finished = true;
+                        continue;
+                    }
+                    state.verifying = false;
+                    poll_interval.min(timeout - elapsed)
+                }
+                Err(_) if state.verifying => {
+                    // A previous successful sweep is now confirmed.
+                    state.finished = true;
+                    continue;
+                }
+                Ok(()) if state.verifying && elapsed >= timeout => {
+                    results[index] = Err(ExternalEngineError::Filesystem {
+                        operation: context.verify_operation,
+                        path: directory.to_path_buf(),
+                        source: io::Error::other(context.absence_error),
+                    });
+                    state.finished = true;
+                    continue;
+                }
+                _ if settle_interval.is_zero() => {
+                    state.finished = true;
+                    continue;
+                }
+                _ => {
+                    // A slow first deletion may itself consume the retry
+                    // budget. Always allow its full absence check. A repeated
+                    // recreation past the deadline still fails above.
+                    state.verifying = true;
+                    settle_interval
+                }
+            };
+            wait = Some(next.max(wait.unwrap_or_default()));
         }
-
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
-            return Err(ExternalEngineError::Filesystem {
-                operation: context.verify_operation,
-                path: directory.to_path_buf(),
-                source: io::Error::other(context.absence_error),
-            });
-        }
-        thread::sleep(settle_interval.min(timeout.saturating_sub(elapsed)));
+        let Some(duration) = wait else {
+            return results;
+        };
+        thread::sleep(duration);
     }
 }
 
@@ -2064,6 +2082,124 @@ mod tests {
         assert!(process.try_wait()?.is_some());
         assert!(!profile_dir.exists());
         assert!(!scratch_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_cleanup_confirms_a_successful_removal_even_without_retry_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let profile = TestDirectory::new()?;
+        fs::write(profile.path().join("Preferences"), b"{}")?;
+        let mut attempts = 0;
+        remove_profile_dir_with(
+            profile.path(),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |path| {
+                attempts += 1;
+                fs::remove_dir_all(path)
+            },
+        )?;
+        assert_eq!(attempts, 2);
+        assert!(!profile.path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_cleanup_still_rejects_persistent_recreation_and_permanent_errors() {
+        let mut attempts = 0;
+        let dirty = remove_profile_dir_with(
+            Path::new("continually-recreated"),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |_| {
+                attempts += 1;
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            dirty,
+            Err(ExternalEngineError::Filesystem {
+                operation: "verify temporary browser profile removal",
+                ..
+            })
+        ));
+        assert_eq!(attempts, 2);
+        let blocked = remove_profile_dir_with(
+            Path::new("permanent-denial"),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |_| Err(io::Error::from(ErrorKind::PermissionDenied)),
+        );
+        assert!(matches!(blocked, Err(ExternalEngineError::Filesystem {
+            operation: "remove temporary browser profile", source, ..
+        }) if source.kind() == ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn profile_cleanup_shares_the_settle_window_and_rechecks_only_pending_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = TestDirectory::scratch()?;
+        let profile = TestDirectory::new()?;
+        let mut steps = Vec::new();
+        let [scratch_result, profile_result] = remove_directories_with(
+            [
+                (scratch.path(), SCRATCH_CLEANUP),
+                (profile.path(), PROFILE_CLEANUP),
+            ],
+            Duration::from_secs(1),
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |path| {
+                let is_profile = path == profile.path();
+                steps.push(is_profile);
+                fs::remove_dir_all(path)?;
+                if steps.len() == 2 {
+                    fs::create_dir(scratch.path())?;
+                }
+                Ok(())
+            },
+        );
+        scratch_result?;
+        profile_result?;
+        assert_eq!(steps, [false, true, false, true, false]);
+        assert!(!scratch.path().try_exists()? && !profile.path().try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_cleanup_failure_does_not_skip_the_other_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = TestDirectory::scratch()?;
+        let profile = TestDirectory::new()?;
+        let [scratch_result, profile_result] = remove_directories_with(
+            [
+                (scratch.path(), SCRATCH_CLEANUP),
+                (profile.path(), PROFILE_CLEANUP),
+            ],
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+            |path| {
+                if path == scratch.path() {
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    fs::remove_dir_all(path)
+                }
+            },
+        );
+        assert!(matches!(
+            scratch_result,
+            Err(ExternalEngineError::Filesystem {
+                operation: "remove temporary browser scratch directory",
+                ..
+            })
+        ));
+        profile_result?;
+        assert!(scratch.path().try_exists()? && !profile.path().try_exists()?);
         Ok(())
     }
 
