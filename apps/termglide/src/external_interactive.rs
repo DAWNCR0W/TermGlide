@@ -65,6 +65,7 @@ pub struct InteractiveOptions {
     pub freeze_background: bool,
     /// Cap passive redraws. The default responds at full speed to input.
     pub max_fps: Option<u16>,
+    pub language: crate::UiLanguage,
     pub hybrid: bool,
 }
 
@@ -78,6 +79,7 @@ impl Default for InteractiveOptions {
             initial_tabs: Vec::new(),
             freeze_background: false,
             max_fps: None,
+            language: crate::UiLanguage::En,
             hybrid: false,
         }
     }
@@ -531,6 +533,7 @@ struct ExternalInteractiveState {
     layout_density: Option<LayoutDensity>,
     input: ExternalInputAdapter,
     frame: ExternalInteractiveFrameAdapter,
+    language: crate::UiLanguage,
     controls: Controls,
     local_keys: controls::LocalKeys,
     tabs: tabs::Tabs,
@@ -691,6 +694,7 @@ impl ExternalInteractiveState {
             layout_density,
             input,
             frame,
+            language: options.language,
             controls: Controls::new(options, home),
             local_keys: controls::LocalKeys::default(),
         };
@@ -882,6 +886,7 @@ where
     let startup = {
         let cols = state.columns;
         let budget = state.frame.max_ansi_bytes;
+        let language = state.language;
         let opening = open_running_engine(
             &mut state,
             &limits,
@@ -892,8 +897,8 @@ where
         tokio::select! {
             result=&mut opening=>result,
             _=tokio::time::sleep(Duration::from_millis(450)),if live_terminal=>{
-                let text = " Loading page...  Ctrl-C to stop ";
-                let loading=format!("\x1b[1;1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",&text[..text.len().min(cols.into())]);
+                let text = language.pick(" Loading page...  Ctrl-C to stop "," 페이지를 여는 중...  Ctrl-C 중지 ");
+                let loading=format!("\x1b[1;1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",tab_ui::fit(text,usize::from(cols)));
                 publish(writer,loading.as_bytes(),budget)?;
                 opening.await
             }
@@ -1623,15 +1628,19 @@ async fn render_view(
                 render_current_frame(running, state, &mut output, cancellation, clock).await?;
             }
             View::Reader(reader) => reader.draw(&mut output)?,
-            View::Links(links) => {
-                links.draw(&mut output, state.columns, state.rows.saturating_sub(1))?
-            }
+            View::Links(links) => links.draw(
+                &mut output,
+                state.columns,
+                state.rows.saturating_sub(1),
+                state.language,
+            )?,
             View::Help => help::draw(
                 &mut output,
                 state.columns,
                 state.rows,
                 state.frame.capabilities.color,
                 state.target.as_str() == ABOUT_BLANK,
+                state.language,
             )?,
         }
     }

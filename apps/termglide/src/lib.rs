@@ -9,6 +9,9 @@ pub mod interactive;
 mod isolated;
 mod links;
 mod reader;
+mod ui;
+
+pub use ui::UiLanguage;
 
 /// A self-contained document that works without an internet connection.
 pub fn demo_url() -> String {

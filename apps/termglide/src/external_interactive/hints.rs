@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use tg_core::{Cancellation, SystemClock};
 use tg_network::{CdpError, CdpTargetSession};
 use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers};
+use unicode_width::UnicodeWidthStr;
 use url::Url;
 
 use super::controls::{Action, View};
@@ -170,24 +171,27 @@ impl Hints {
             .is_none_or(|key| mark.code.as_bytes().first() == Some(&key))
     }
 
-    pub(super) fn status(&self, columns: u16) -> String {
+    pub(super) fn status(&self, columns: u16, language: crate::UiLanguage) -> String {
         if let Some(mark) = self.selected.and_then(|n| self.marks.get(n)) {
             let suffix = if mark.origin.is_some() && columns >= 80 {
-                "  Enter Click  Alt-Enter New tab  Esc"
+                language.pick(
+                    "  Enter Click  Alt-Enter New tab  Esc",
+                    "  Enter 클릭  Alt-Enter 새 탭  Esc",
+                )
             } else {
-                "  Enter Click  Esc"
+                language.pick("  Enter Click  Esc", "  Enter 클릭  Esc")
             };
-            let mut line = format!(" Hints  {}  ", mark.code);
-            let room = usize::from(columns).saturating_sub(suffix.len());
+            let mut line = format!(" {}  {}  ", language.pick("Hints", "표식"), mark.code);
+            let room = usize::from(columns).saturating_sub(suffix.width());
             if let Some(origin) = &mark.origin
-                && line.len() + origin.len() + 2 <= room
+                && line.width() + origin.len() + 2 <= room
             {
                 line.push_str(origin);
                 line.push_str("  ");
             }
             line.push_str(&super::tab_ui::fit(
                 &mark.description,
-                room.saturating_sub(line.len()),
+                room.saturating_sub(line.width()),
             ));
             line.push_str(suffix);
             line
@@ -196,7 +200,11 @@ impl Hints {
                 || self.marks.len().to_string(),
                 |letter| format!("{}_", letter as char),
             );
-            format!(" Hints  {key}  Type a label  Tab Select  Esc Cancel  Ctrl-C Quit ")
+            if language == crate::UiLanguage::Ko {
+                format!(" 표식  {key}  글자 입력  Tab 선택  Esc 취소  Ctrl-C 종료 ")
+            } else {
+                format!(" Hints  {key}  Type a label  Tab Select  Esc Cancel  Ctrl-C Quit ")
+            }
         }
     }
 
@@ -476,12 +484,12 @@ mod tests {
             24,
         ));
         hints.selected = Some(0);
-        let status = hints.status(110);
+        let status = hints.status(110, crate::UiLanguage::En);
         assert!(status.contains("https://example.org"));
         assert!(status.contains("다음"));
         assert!(!status.contains("private"));
         assert!(!status.contains(['\x1b', '\u{202e}']));
-        assert!(!hints.status(35).contains("https://"));
+        assert!(!hints.status(35, crate::UiLanguage::En).contains("https://"));
     }
 
     #[test]

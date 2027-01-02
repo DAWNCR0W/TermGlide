@@ -11,6 +11,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Switch between English and Korean controls with `Ctrl-K`, or start in Korean
+  with `--ui-language ko`. Follow the [Korean guide](README.ko.md) for a walkthrough.
 - Toggle between recent tabs with `Alt-0`, reorder tabs with `Ctrl-Shift-PageUp/Down`,
   and use the command palette to duplicate a URL or search by host.
 - Save a viewport or full-page PNG, dump Markdown or links, and use CSS selectors

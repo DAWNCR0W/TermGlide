@@ -89,8 +89,17 @@ impl Location {
         self.field.text()
     }
 
-    pub(super) fn draw(&self, out: &mut Vec<u8>, rows: u16, columns: u16) -> io::Result<()> {
-        self.field.draw(out, rows, columns)
+    pub(super) fn draw(
+        &self,
+        out: &mut Vec<u8>,
+        rows: u16,
+        columns: u16,
+        ui: crate::UiLanguage,
+    ) -> io::Result<()> {
+        match ui {
+            crate::UiLanguage::Ko => self.field.draw_prompt(out, rows, columns, "주소 (Esc)> "),
+            crate::UiLanguage::En => self.field.draw(out, rows, columns),
+        }
     }
 
     pub(super) fn edit(&mut self, input: &InputEvent) -> Edit {

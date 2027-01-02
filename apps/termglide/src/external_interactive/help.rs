@@ -60,6 +60,7 @@ const COMPACT: &[Shortcut] = &[
 
 struct Guide<'a> {
     out: &'a mut Vec<u8>,
+    language: crate::UiLanguage,
     outer: usize,
     height: usize,
     width: usize,
@@ -70,28 +71,32 @@ struct Guide<'a> {
 }
 
 impl Guide<'_> {
-    // The local copy is deliberately ASCII, including in a one-cell terminal.
-    fn text(&mut self, x: usize, y: usize, style: &str, text: &str) -> io::Result<()> {
+    fn text(&mut self, x: usize, y: usize, style: &str, text: &'static str) -> io::Result<()> {
         let row = self.top + y;
         let col = self.start + x;
         if row >= self.height || x >= self.width {
             return Ok(());
         }
         let room = self.outer.saturating_sub(col).min(self.width - x);
-        let count = room.min(text.len());
-        if count > 0 {
+        if room > 0 {
             write!(
                 self.out,
                 "\x1b[{};{}H{style}{}\x1b[0m",
                 row + 1,
                 col + 1,
-                &text[..count]
+                super::tab_ui::fit(self.language.label(text), room)
             )?;
         }
         Ok(())
     }
 
-    fn section(&mut self, x: usize, y: usize, title: &str, entries: &[Shortcut]) -> io::Result<()> {
+    fn section(
+        &mut self,
+        x: usize,
+        y: usize,
+        title: &'static str,
+        entries: &[Shortcut],
+    ) -> io::Result<()> {
         self.text(x, y, self.accent, title)?;
         for (i, (key, description)) in entries.iter().enumerate() {
             self.text(x, y + i + 1, "\x1b[1m", key)?;
@@ -107,6 +112,7 @@ pub(super) fn draw(
     rows: u16,
     color: ColorLevel,
     startup: bool,
+    language: crate::UiLanguage,
 ) -> io::Result<()> {
     let outer = usize::from(columns);
     let height = usize::from(rows.saturating_sub(1));
@@ -136,6 +142,7 @@ pub(super) fn draw(
     };
     let mut ui = Guide {
         out,
+        language,
         outer,
         height,
         width,
@@ -164,12 +171,14 @@ pub(super) fn draw(
     } else {
         let start = if height >= 9 { 2 } else { 1 };
         let label = if width >= 21 { 7 } else { 4 };
-        for (i, (key, description)) in COMPACT.iter().enumerate() {
+        let reserve_quit = height >= 3 && height < COMPACT.len() + start;
+        let room = height.saturating_sub(start + usize::from(reserve_quit));
+        for (i, (key, description)) in COMPACT.iter().take(room).enumerate() {
             ui.text(0, i + start, ui.accent, key)?;
             ui.text(label, i + start, "", description)?;
         }
-        if height >= 3 && height < COMPACT.len() + start {
-            ui.text(0, height - 1, "\x1b[1m", "^C  Quit              ")?;
+        if reserve_quit {
+            ui.text(0, height - 1, "\x1b[1m", "^C  Quit")?;
         }
     }
     Ok(())
@@ -180,10 +189,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn korean_shortcuts_fit_through_both_layout_breakpoints() -> io::Result<()> {
+        for width in 1..=96 {
+            for height in [1, 2, 6, 12, 20, 21, 25] {
+                let mut out = Vec::new();
+                draw(
+                    &mut out,
+                    width,
+                    height,
+                    ColorLevel::TrueColor,
+                    true,
+                    crate::UiLanguage::Ko,
+                )?;
+                let text = std::str::from_utf8(&out).map_err(io::Error::other)?;
+                assert!(!text.contains(&format!("\x1b[{height};1H")));
+                if width >= 72 && height >= 21 {
+                    assert!(text.contains("오프라인 데모 열기"));
+                    assert!(text.contains("목차"));
+                }
+                if width >= 12 && height == 6 {
+                    assert!(text.contains("^C  종료\x1b[0m"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn guide_leaves_the_status_row_free_and_respects_no_color() -> io::Result<()> {
         for (cols, rows) in [(1, 1), (3, 2), (15, 5), (40, 12), (72, 21), (120, 30)] {
             let mut output = Vec::new();
-            draw(&mut output, cols, rows, ColorLevel::Monochrome, true)?;
+            draw(
+                &mut output,
+                cols,
+                rows,
+                ColorLevel::Monochrome,
+                true,
+                crate::UiLanguage::En,
+            )?;
             let text = String::from_utf8_lossy(&output);
             assert!(!text.contains(&format!("\x1b[{rows};")));
             assert!(!text.contains("38;") && !text.contains("48;"));

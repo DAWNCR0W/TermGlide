@@ -2,6 +2,8 @@
 
 > The graphical web, inside your terminal.
 
+[한국어 안내서](README.ko.md)
+
 [![CI](https://github.com/DAWNCR0W/TermGlide/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/DAWNCR0W/TermGlide/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/DAWNCR0W/TermGlide)](https://github.com/DAWNCR0W/TermGlide/releases/latest)
 [![Rust 1.92+](https://img.shields.io/badge/Rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
@@ -34,6 +36,11 @@ To try a source build without visiting a site, run `termglide --demo` or press
 `F7` at the starting prompt. Press `h`, then type the yellow label beside
 **Change sky**. The page, landscape and interaction are built in. Opening a link
 to GitHub needs a connection.
+
+Use `--ui-language ko` for Korean terminal controls. Press `Ctrl-K` and search
+for `한국어` or `English` to switch during a session. Set `TERMGLIDE_UI_LANGUAGE`
+to `en` (default) or `ko` for future launches. The setting leaves website
+content, browser language and scripted output unchanged.
 
 ## Choose a renderer
 

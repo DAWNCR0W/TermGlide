@@ -9,6 +9,7 @@ use tg_terminal::{
     Attributes, CellWidth, Color, InputEvent, KeyCode, KeyEventKind, Modifiers, RgbaSurface,
     Surface, SurfaceError,
 };
+use unicode_width::UnicodeWidthStr;
 
 use super::controls::Action;
 use super::{
@@ -47,9 +48,15 @@ pub(super) struct Find {
 }
 
 impl Find {
-    pub(super) fn draw(&self, out: &mut Vec<u8>, row: u16, columns: u16) -> io::Result<()> {
+    pub(super) fn draw(
+        &self,
+        out: &mut Vec<u8>,
+        row: u16,
+        columns: u16,
+        ui: crate::UiLanguage,
+    ) -> io::Result<()> {
         let prefix = if self.failed {
-            "Find unavailable> ".to_owned()
+            ui.pick("Find unavailable> ", "찾기 불가> ").to_owned()
         } else if let Some(found) = &self.result {
             let number = if found.count == 0 {
                 0
@@ -57,18 +64,25 @@ impl Find {
                 found.current + 1
             };
             let more = if found.clipped { "+" } else { "" };
-            format!("Find {number}/{}{more}> ", found.count)
+            format!(
+                "{} {number}/{}{more}> ",
+                ui.pick("Find", "찾기"),
+                found.count
+            )
         } else {
-            "Find> ".to_owned()
+            ui.pick("Find> ", "찾기> ").to_owned()
         };
         let hint = if columns >= 70 {
-            " Enter Next  Up Prev  Esc Close "
+            ui.pick(
+                " Enter Next  Up Prev  Esc Close ",
+                " Enter 다음  ↑ 이전  Esc 닫기 ",
+            )
         } else if columns >= 42 {
             " Enter  Esc "
         } else {
             ""
         };
-        let width = columns - hint.len() as u16;
+        let width = columns - hint.width() as u16;
         self.field.draw_prompt(out, row, width, &prefix)?;
         if !hint.is_empty() && row > 0 {
             write!(out, "\x1b[{row};{}H\x1b[7m{hint}\x1b[0m", width + 1)?;
