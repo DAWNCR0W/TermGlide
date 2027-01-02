@@ -23,7 +23,7 @@ fn demo(state: &mut State, key: KeyCode) -> Result<Start, Error> {
     state.target = url::Url::parse(&crate::demo_url())?;
     state.controls.address = None;
     state.controls.view = View::Page;
-    state.controls.consumed = Some(key);
+    state.local_keys.consume(&key);
     Ok(Start::Navigate)
 }
 

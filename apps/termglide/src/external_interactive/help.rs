@@ -33,7 +33,7 @@ const READ: &[Shortcut] = &[
     ("Ctrl-R", "Refresh text"),
 ];
 const GENERAL: &[Shortcut] = &[
-    ("F7", "Open local demo"),
+    ("F4", "Command menu"),
     ("Tab", "Focus next control"),
     ("Enter", "Activate control"),
     ("? / F1", "Show shortcuts"),
