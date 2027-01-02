@@ -69,6 +69,18 @@ baseline so that text panels leave no stale rows. The reader uses a bounded snap
 the main document’s rendered text. The picker validates HTTP(S) destinations in Rust and
 displays the destination origin ahead of the page-supplied label.
 
+The reader indexes headings and search matches by UTF-8 byte range. It remaps lowercase
+matches to whole graphemes and reflows lines without changing those ranges. Refresh
+looks for the nearest occurrence of the first visible line in a fresh snapshot.
+
+Click hints stop the live feed and keep one frame until selection or cancellation.
+A helper in an isolated main-frame execution context holds the original DOM references.
+It sends bounded positions to the client, which places labels after text projection
+or directly in the native pixel buffer. At selection, the helper checks visibility,
+position, hit testing and the original label and destination. A valid click goes
+through CDP mouse input. A changed target cancels the action. Verification and dispatch
+are separate commands, so a page can still move between them.
+
 ## Dialog handling
 
 The application enables dialog dismissal on its page sessions. Chrome can block the
