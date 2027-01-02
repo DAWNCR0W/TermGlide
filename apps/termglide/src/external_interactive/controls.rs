@@ -133,6 +133,9 @@ impl ExternalInteractiveState {
         if let Some(bar) = &controls.address {
             return bar.draw(out, self.rows, self.columns);
         }
+        if let Some(find) = &self.find {
+            return find.draw(out, self.rows, self.columns);
+        }
         let text = if let Some(hints) = &self.hints {
             hints.status()
         } else if let Some(notice) = controls.notice {
@@ -169,7 +172,9 @@ fn page_status(url: &Url, columns: u16) -> String {
         25..=39 => " g URL  r Read  ? Help  ^C Quit ",
         40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
         75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
-        _ => " g URL  r Read  f Links  h Hints  [ ] History  ^K Menu  ? Help  Ctrl-C Quit ",
+        _ => {
+            " g URL  r Read  f Links  h Hints  ^F Find  [ ] History  ^K Menu  ? Help  Ctrl-C Quit "
+        }
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
@@ -183,47 +188,6 @@ fn page_status(url: &Url, columns: u16) -> String {
     } else {
         hint.to_owned()
     }
-}
-
-pub(super) fn draw_help(out: &mut Vec<u8>, columns: u16, rows: u16) -> std::io::Result<()> {
-    const LINES: &[&str] = &[
-        "TermGlide",
-        "Browse with Chrome in your terminal",
-        "",
-        "Ctrl-K / F4       Find a tab or command",
-        "Ctrl-T / Ctrl-W   New tab / close tab",
-        "Ctrl-N / Ctrl-P   Next / previous tab",
-        "Alt-1..9 / Alt-U  Select tab / reopen URL",
-        "Alt-Enter         Open address or link in a tab",
-        "g / Ctrl-L        Enter an address or search",
-        "r / F2            Read page text",
-        "/  n  N           Find, next, previous in reader",
-        "f / F3            Filter and open links",
-        "h / F6            Label visible controls",
-        "[ / Alt+Left      Back",
-        "] / Alt+Right     Forward",
-        "+ / -             Zoom in / out",
-        "l / Ctrl-R        Reload",
-        "Tab / Enter       Focus / activate",
-        "Arrows, PgUp, PgDn or mouse wheel to scroll",
-        "",
-        "Esc               Close a panel",
-        "? / F1            Show shortcuts",
-        "Ctrl-C            Quit",
-    ];
-    let left = columns.saturating_sub(50) / 2 + 1;
-    let top = rows.saturating_sub(LINES.len() as u16) / 2 + 1;
-    write!(out, "\x1b[0m\x1b[2J\x1b[H")?;
-    for (offset, line) in LINES.iter().enumerate() {
-        let row = top + offset as u16;
-        if row >= rows {
-            break;
-        }
-        let width = line.len().min(usize::from(columns - left + 1));
-        let style = if offset == 0 { "\x1b[1;4m" } else { "" };
-        write!(out, "\x1b[{row};{left}H{style}{}\x1b[0m", &line[..width])?;
-    }
-    Ok(())
 }
 
 pub(super) fn address_url(text: &str, template: &str) -> Option<Url> {
@@ -306,7 +270,11 @@ pub(super) async fn handle_input(
             return Ok(Action::Ignore);
         }
         return Ok(
-            if state.controls.address.is_none() && state.shows_page() && state.hints.is_none() {
+            if state.controls.address.is_none()
+                && state.shows_page()
+                && state.hints.is_none()
+                && state.find.is_none()
+            {
                 Action::Forward
             } else {
                 Action::Ignore
@@ -314,8 +282,13 @@ pub(super) async fn handle_input(
         );
     }
     let was_page = state.shows_page();
-    let had_hints = state.hints.is_some();
-    let hint_action = if had_hints {
+    let had_overlay = state.hints.is_some() || state.find.is_some();
+    let local_action = if state.find.is_some() {
+        let engine = running
+            .as_mut()
+            .ok_or(ExternalInteractiveError::StateUnavailable)?;
+        state.find_input(engine, input).await?
+    } else if state.hints.is_some() {
         let engine = running
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
@@ -323,7 +296,7 @@ pub(super) async fn handle_input(
     } else {
         None
     };
-    let action = if let Some(action) = hint_action {
+    let action = if let Some(action) = local_action {
         action
     } else if let Some(action) =
         super::tabs::route(running, state, input, cancellation, clock).await?
@@ -335,8 +308,9 @@ pub(super) async fn handle_input(
     } else {
         route_input(running, state, input, cancellation, clock).await?
     };
-    let action = if had_hints
+    let action = if had_overlay
         && state.hints.is_none()
+        && state.find.is_none()
         && matches!(action, Action::Ignore | Action::Controls)
     {
         Action::Render
@@ -422,6 +396,16 @@ async fn route_input(
             _ => state.controls.notice = Some("Could not refresh reader"),
         }
         return Ok(Action::Render);
+    }
+    if matches!(input, InputEvent::Key { code:KeyCode::Character('f' | 'F'), modifiers,kind:KeyEventKind::Press,.. } if *modifiers == Modifiers::CONTROL)
+    {
+        if let View::Reader(reader) = &mut state.controls.view {
+            reader.start_search();
+            return Ok(Action::Render);
+        }
+        if state.shows_page() {
+            return Ok(state.start_find());
+        }
     }
     // Leave printable keys to the active panel (including its search field),
     // while keeping terminal-level navigation available from every panel.

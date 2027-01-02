@@ -74,12 +74,18 @@ struct Cli {
     command: Option<Command>,
     /// Open a URL or search for a phrase
     url_or_query: Option<String>,
+    /// Open the built-in offline demo
+    #[arg(long, conflicts_with = "url_or_query")]
+    demo: bool,
     /// Start in the text reader, or emit plain text when piped
     #[arg(long)]
     reader: bool,
     /// Pause page tasks in background tabs until you return (interactive only)
     #[arg(long)]
     freeze_background: bool,
+    /// Limit automatic animation redraws to 1–120 frames per second (interactive only)
+    #[arg(long, value_name = "FPS", value_parser = clap::value_parser!(u16).range(1..=120))]
+    max_fps: Option<u16>,
     /// Open an additional tab (repeat up to 15 times, interactive only)
     #[arg(long, value_name = "URL_OR_QUERY")]
     tab: Vec<String>,
@@ -286,6 +292,10 @@ enum AppError {
     TabsRequireTerminal,
     #[error("--freeze-background requires an interactive terminal")]
     FreezeRequiresTerminal,
+    #[error("--max-fps requires an interactive terminal")]
+    FpsRequiresTerminal,
+    #[error("--demo opens a page and cannot be combined with a subcommand")]
+    DemoWithCommand,
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -297,6 +307,8 @@ impl AppError {
             | Self::InvalidScale
             | Self::DataLimit
             | Self::FreezeRequiresTerminal
+            | Self::FpsRequiresTerminal
+            | Self::DemoWithCommand
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -379,11 +391,17 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if cli.demo && cli.command.is_some() {
+        return Err(AppError::DemoWithCommand);
+    }
     if !cli.tab.is_empty() && !is_interactive_request(&cli) {
         return Err(AppError::TabsRequireTerminal);
     }
     if cli.freeze_background && !is_interactive_request(&cli) {
         return Err(AppError::FreezeRequiresTerminal);
+    }
+    if cli.max_fps.is_some() && !is_interactive_request(&cli) {
+        return Err(AppError::FpsRequiresTerminal);
     }
     let runtime = runtime_options(&cli)?;
     if matches!(cli.command, Some(Command::Doctor)) {
@@ -409,6 +427,7 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
                 custom_viewport: cli.viewport.is_some(),
                 initial_tabs,
                 freeze_background: cli.freeze_background,
+                max_fps: cli.max_fps,
             },
         )
         .await?;
@@ -625,6 +644,9 @@ fn additional_tabs(inputs: &[String], config: &Config) -> Result<Vec<String>, Ap
 }
 
 fn command_target(cli: &Cli, config: &Config) -> Result<BrowserUrl, AppError> {
+    if cli.demo {
+        return Ok(BrowserUrl::parse(&termglide::demo_url())?);
+    }
     let input = match &cli.command {
         Some(Command::Inspect { url_or_query })
         | Some(Command::Snapshot { url_or_query, .. })

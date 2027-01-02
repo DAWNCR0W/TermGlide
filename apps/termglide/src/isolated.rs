@@ -3,11 +3,7 @@
 use serde_json::{Value, json};
 use tg_network::{CdpError, CdpTargetSession};
 
-pub(crate) async fn evaluate(
-    page: &mut CdpTargetSession<'_>,
-    expression: &str,
-    by_value: bool,
-) -> Result<Value, CdpError> {
+async fn context(page: &mut CdpTargetSession<'_>) -> Result<u64, CdpError> {
     let tree = page.send("Page.getFrameTree", json!({})).await?.result;
     let frame = tree["frameTree"]["frame"]["id"]
         .as_str()
@@ -21,9 +17,81 @@ pub(crate) async fn evaluate(
         )
         .await?
         .result;
-    let context = world["executionContextId"]
+    world["executionContextId"]
         .as_u64()
-        .ok_or(CdpError::InvalidResponse("execution context"))?;
+        .ok_or(CdpError::InvalidResponse("execution context"))
+}
+
+/// Always send caller data as a CDP value, separate from the fixed helper.
+pub(crate) async fn call(
+    page: &mut CdpTargetSession<'_>,
+    function: &str,
+    argument: Value,
+) -> Result<Value, CdpError> {
+    let id = context(page).await?;
+    let mut response = page
+        .send(
+            "Runtime.callFunctionOn",
+            json!({
+                "executionContextId":id, "functionDeclaration":function, "returnByValue":true,
+                "arguments":[{"value":argument}], "silent":true
+            }),
+        )
+        .await?
+        .result;
+    if response.get("exceptionDetails").is_some() {
+        return Err(CdpError::InvalidResponse("isolated function"));
+    }
+    Ok(response["result"]["value"].take())
+}
+
+pub(crate) async fn evaluate(
+    page: &mut CdpTargetSession<'_>,
+    expression: &str,
+    by_value: bool,
+) -> Result<Value, CdpError> {
+    let id = context(page).await?;
+    evaluate_in(page, id, expression, by_value).await
+}
+
+// Reuse one read-only measurement context for successive compositor frames.
+// Page navigation or changing the target invalidates it. No handles are cached.
+#[derive(Default)]
+pub(crate) struct MeasurementWorld {
+    current: Option<(String, u64)>,
+}
+
+impl MeasurementWorld {
+    pub(crate) fn reset(&mut self) {
+        self.current = None;
+    }
+
+    pub(crate) async fn measure(
+        &mut self,
+        page: &mut CdpTargetSession<'_>,
+        expression: &str,
+    ) -> Result<Value, CdpError> {
+        if let Some((session, id)) = &self.current
+            && session == page.session_id()
+        {
+            match evaluate_in(page, *id, expression, true).await {
+                Err(CdpError::Protocol(_)) => self.reset(),
+                result => return result,
+            }
+        }
+        let id = context(page).await?;
+        let value = evaluate_in(page, id, expression, true).await?;
+        self.current = Some((page.session_id().to_owned(), id));
+        Ok(value)
+    }
+}
+
+async fn evaluate_in(
+    page: &mut CdpTargetSession<'_>,
+    context: u64,
+    expression: &str,
+    by_value: bool,
+) -> Result<Value, CdpError> {
     let mut result = page
         .send(
             "Runtime.evaluate",

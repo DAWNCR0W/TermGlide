@@ -29,6 +29,8 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 mod controls;
+mod find;
+mod help;
 mod hints;
 mod live;
 mod location;
@@ -48,6 +50,11 @@ use crate::interactive::{
 
 const ABOUT_BLANK: &str = "about:blank";
 
+trait PageOverlay {
+    fn cells(&self, surface: &mut Surface, mono: bool) -> Result<(), tg_terminal::SurfaceError>;
+    fn pixels(&self, surface: &mut tg_terminal::RgbaSurface, columns: u16, rows: u16);
+}
+
 /// Preferences for a live terminal. The reusable host API uses the product defaults.
 pub struct InteractiveOptions {
     pub search_template: String,
@@ -56,6 +63,8 @@ pub struct InteractiveOptions {
     pub custom_viewport: bool,
     pub initial_tabs: Vec<String>,
     pub freeze_background: bool,
+    /// Cap passive redraws. The default responds at full speed to input.
+    pub max_fps: Option<u16>,
     pub hybrid: bool,
 }
 
@@ -68,6 +77,7 @@ impl Default for InteractiveOptions {
             custom_viewport: false,
             initial_tabs: Vec::new(),
             freeze_background: false,
+            max_fps: None,
             hybrid: false,
         }
     }
@@ -409,7 +419,7 @@ impl ExternalInteractiveFrameAdapter {
         screenshot: &str,
         control: &TerminalTransactionControl<'_>,
         text: Option<&TextLayer>,
-        hints: Option<&hints::Hints>,
+        overlay: Option<&dyn PageOverlay>,
     ) -> Result<ExternalFrameSequenceOutput, ExternalInteractiveError> {
         self.issued_generation = self.issued_generation.max(generation);
         let output = self.sequence.push_png_base64_with_overlay_controlled(
@@ -429,8 +439,8 @@ impl ExternalInteractiveFrameAdapter {
                 if let Some(layer) = text {
                     layer.overlay(surface)?;
                 }
-                if let Some(hints) = hints {
-                    hints.cells(
+                if let Some(layer) = overlay {
+                    layer.cells(
                         surface,
                         self.capabilities.color == tg_terminal::ColorLevel::Monochrome,
                     )?;
@@ -530,6 +540,8 @@ struct ExternalInteractiveState {
     native: Option<BandRenderer>,
     custom_viewport: bool,
     hints: Option<hints::Hints>,
+    find: Option<find::Find>,
+    pacing: live::Pacing,
     last_png: Option<String>,
     clear_image: bool,
 }
@@ -664,6 +676,8 @@ impl ExternalInteractiveState {
             default_density: layout_density,
             screen_rows: request.terminal_rows,
             hints: None,
+            find: None,
+            pacing: live::Pacing::new(options.max_fps)?,
             last_png: None,
             clear_image: true,
             target,
@@ -795,6 +809,7 @@ struct RunningExternalEngine {
     cdp: CdpSession,
     target_session_id: String,
     feed: live::Feed,
+    world: crate::isolated::MeasurementWorld,
 }
 
 /// Runs one testable external-Chrome interaction loop over a caller-owned event stream and writer.
@@ -866,23 +881,58 @@ where
         }
     }
     let mut events = futures_util::stream::iter(first).chain(events);
-    let mut running = Some(open_running_engine(&mut state, &limits, cancellation).await?);
-    if start_reader
-        && state.shows_page()
-        && let Some(engine) = &mut running
-    {
-        state.open_reader(engine).await;
-    }
-    let operation = run_loop(
-        &mut running,
-        &mut state,
-        &mut events,
-        writer,
-        cancellation,
-        &limits,
+    let startup = {
+        let cols = state.columns;
+        let budget = state.frame.max_ansi_bytes;
+        let opening = open_running_engine(
+            &mut state,
+            &limits,
+            cancellation,
+            live_terminal && !start_reader,
+        );
+        tokio::pin!(opening);
+        tokio::select! {
+            result=&mut opening=>result,
+            _=tokio::time::sleep(Duration::from_millis(450)),if live_terminal=>{
+                let text = " Loading page...  Ctrl-C to stop ";
+                let loading=format!("\x1b[1;1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",&text[..text.len().min(cols.into())]);
+                publish(writer,loading.as_bytes(),budget)?;
+                opening.await
+            }
+        }
+    };
+    let mut running = match startup {
+        Ok(engine) => Some(engine),
+        Err(
+            ExternalInteractiveError::Cancelled
+            | ExternalInteractiveError::Engine(ExternalEngineError::Cancelled),
+        ) if cancellation.is_cancelled() => {
+            return Ok(report(ExternalInteractiveExitReason::Cancelled, 0, 0, 0));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut progress = Progress {
         live_terminal,
-    )
-    .await;
+        report: report(ExternalInteractiveExitReason::Cancelled, 0, 0, 0),
+    };
+    // The browser and the terminal guard remain owned outside the interruptible
+    // operation. A cancelled CDP wait follows the same explicit cleanup path.
+    let reason = tokio::select! {
+        biased;
+        _=cancellation.cancelled()=>Ok(ExternalInteractiveExitReason::Cancelled),
+        outcome=async {
+            if start_reader && state.shows_page()
+                && let Some(engine) = &mut running
+            {
+                state.open_reader(engine).await;
+            }
+            run_loop(&mut running,&mut state,&mut events,writer,cancellation,&limits,&mut progress).await
+        }=>outcome,
+    };
+    let operation = reason.map(|reason| ExternalInteractiveReport {
+        reason,
+        ..progress.report
+    });
     let graphics_cleanup = if let Some(native) = &mut state.native {
         let erase = native.reset();
         if erase.is_empty() {
@@ -933,20 +983,54 @@ pub async fn run_terminal_with_options(
     let operation = {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
-        run_with_options(
+        let session_cancel = cancellation.child();
+        let quit = session_cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let events = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        // Poll the real input source while Chrome is busy, including while
+        // starting or navigating. Keep ordinary input ordered and bounded.
+        let pump = async move {
+            let mut terminal = external_crossterm_events();
+            while let Some(event) = terminal.next().await {
+                if matches!(event, Ok(InteractiveEvent::Quit)) {
+                    quit.cancel();
+                    return true;
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            false
+        };
+        let session = run_with_options(
             request,
-            external_crossterm_events(),
+            events,
             &mut writer,
-            cancellation,
+            &session_cancel,
             limits,
             options,
             true,
-        )
-        .await
+        );
+        tokio::pin!(session);
+        tokio::select! {
+            result=&mut session=>result,
+            was_quit=pump=>{
+                let result = session.await;
+                result.map(|mut report| {
+                    if was_quit {report.reason=ExternalInteractiveExitReason::Quit;}
+                    report
+                })
+            }
+        }
     };
     signal_task.abort();
     let restore = guard.restore();
     preserve_terminal_restore(operation, restore)
+}
+
+struct Progress {
+    live_terminal: bool,
+    report: ExternalInteractiveReport,
 }
 
 async fn run_loop<S, W>(
@@ -956,16 +1040,15 @@ async fn run_loop<S, W>(
     writer: &mut W,
     cancellation: &Cancellation,
     limits: &ExternalInteractiveLimits,
-    live_terminal: bool,
-) -> Result<ExternalInteractiveReport, ExternalInteractiveError>
+    progress: &mut Progress,
+) -> Result<ExternalInteractiveExitReason, ExternalInteractiveError>
 where
     S: Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin,
     W: Write + ?Sized,
 {
     let clock = SystemClock::default();
-    let mut frames_written = 0usize;
-    let mut events_processed = 0usize;
-    let mut relaunches = 0usize;
+    let live_terminal = progress.live_terminal;
+    let stats = &mut progress.report;
     let mut crash_poll = tokio::time::interval(limits.crash_poll_interval);
     crash_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut refresh = Refresh::new();
@@ -980,6 +1063,10 @@ where
         match action {
             Action::Quit => break ExternalInteractiveExitReason::Quit,
             Action::Render => {
+                let started = Instant::now();
+                let streamed = running
+                    .as_ref()
+                    .is_some_and(|engine| engine.feed.pending.is_some());
                 if let Some(engine) = running.as_mut()
                     && engine.feed.pending.is_none()
                     && engine.feed.active
@@ -996,7 +1083,8 @@ where
                 )
                 .await?;
                 if changed {
-                    increment(&mut frames_written)?;
+                    state.pacing.painted(streamed.then_some(started));
+                    increment(&mut stats.frames_written)?;
                 }
                 refresh.painted(changed);
                 fallback_at = None;
@@ -1015,12 +1103,15 @@ where
         let visible = focused
             && state.shows_page()
             && state.controls.address.is_none()
-            && state.hints.is_none();
+            && state.hints.is_none()
+            && state.find.is_none();
         let engine = running
             .as_mut()
             .ok_or(ExternalInteractiveError::StateUnavailable)?;
         engine.update_feed(live_terminal && visible).await?;
-        let deadline = if engine.feed.active {
+        let deadline = if engine.feed.pending.is_some() {
+            Some(state.pacing.next(Instant::now()))
+        } else if engine.feed.active {
             fallback_at
         } else {
             Some(refresh.deadline)
@@ -1035,7 +1126,7 @@ where
             message=engine.cdp.receive_event()=>{
                 match message {
                     Ok(event) if event.method=="Page.screencastFrame"=>{
-                        if engine.accept_frame(event).await? {
+                        if engine.accept_frame(event).await? && state.pacing.ready(Instant::now()) {
                             action=Action::Render;
                         }
                     }
@@ -1052,6 +1143,11 @@ where
                         }
                     }
                     Ok(event)=>{
+                        if event.method == "Page.frameNavigated" &&
+                            event.session_id.as_ref()==Some(&engine.target_session_id) &&
+                            event.params["frame"].get("parentId").is_none() {
+                            engine.world.reset();
+                        }
                         if state.metadata(&event,&engine.target_session_id) {
                             action=state.sync_tabs(engine,cancellation,&clock).await?;
                         } else if matches!(event.method.as_str(),"Target.targetInfoChanged"|"Page.frameNavigated") {
@@ -1060,7 +1156,7 @@ where
                     }
                     Err(CdpError::Timeout)=>{}
                     Err(e)=>{
-                        if recover_if_browser_exited(running,state,limits,cancellation,&clock,&mut relaunches).await?{
+                        if recover_if_browser_exited(running,state,limits,cancellation,&clock,&mut stats.relaunches).await?{
                             action=Action::Render;
                         }else{return Err(e.into());}
                     }
@@ -1069,8 +1165,8 @@ where
             },
             event=events.next()=>{
                 let Some(event)=event else{break ExternalInteractiveExitReason::EndOfInput;};
-                if events_processed>=limits.max_events{return Err(ExternalInteractiveError::EventLimit);}
-                increment(&mut events_processed)?;
+                if stats.events_processed>=limits.max_events{return Err(ExternalInteractiveError::EventLimit);}
+                increment(&mut stats.events_processed)?;
                 Some(event?)
             }
         };
@@ -1080,7 +1176,7 @@ where
             limits,
             cancellation,
             &clock,
-            &mut relaunches,
+            &mut stats.relaunches,
         )
         .await?
         {
@@ -1104,6 +1200,14 @@ where
                         }
                     );
                     if running.as_ref().is_some_and(|r| r.feed.active) {
+                        if !release {
+                            state.pacing.interacted(Instant::now());
+                            if let Some(engine) = running.as_mut() {
+                                // A queued picture predates this input. Wait for a fresh
+                                // frame, or the existing fallback capture if none arrives.
+                                engine.feed.pending = None;
+                            }
+                        }
                         // A few Chrome builds can accept a stream request but never
                         // deliver a frame. Keep input responsive in that case.
                         fallback_at
@@ -1129,6 +1233,14 @@ where
                     engine.stop_feed().await?;
                 }
                 apply_resize(running, state, columns, rows, cancellation, &clock).await?;
+                if let Some(find) = &mut state.find
+                    && find.result.is_some()
+                    && let Some(engine) = running.as_mut()
+                {
+                    let mut page = engine.cdp.session(engine.target_session_id.clone())?;
+                    find.seek(&mut page, 0).await?;
+                    state.last_png = None;
+                }
                 action = Action::Render;
             }
             Some(InteractiveEvent::Unsupported(_)) if live_terminal => continue,
@@ -1139,7 +1251,7 @@ where
             }
         }
     };
-    Ok(report(reason, events_processed, frames_written, relaunches))
+    Ok(reason)
 }
 
 // A click, wheel event or a delayed script can paint after the CDP response.
@@ -1192,38 +1304,40 @@ async fn open_running_engine(
     state: &mut ExternalInteractiveState,
     limits: &ExternalInteractiveLimits,
     cancellation: &Cancellation,
+    progressive: bool,
 ) -> Result<RunningExternalEngine, ExternalInteractiveError> {
     let process = launch_process(state.launch_options.clone(), cancellation.clone()).await?;
     let endpoint = process.endpoint().websocket_url();
-    let mut cdp = match CdpSession::connect(&endpoint, limits.cdp.clone()).await {
+    let connection = tokio::select! {
+        _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
+        result=CdpSession::connect(&endpoint,limits.cdp.clone())=>result.map_err(ExternalInteractiveError::Cdp),
+    };
+    let mut cdp = match connection {
         Ok(cdp) => cdp,
-        Err(error) => {
-            return Err(finish_startup_failure(
-                ExternalInteractiveError::Cdp(error),
-                None,
-                process,
-            )
-            .await);
-        }
+        Err(error) => return Err(finish_startup_failure(error, None, process).await),
     };
     cdp.set_auto_dismiss_dialogs(true);
-    let target_session_id = match configure_target(&mut cdp, state).await {
+    let configured = tokio::select! {
+        _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
+        result=configure_target(&mut cdp,state,progressive)=>result,
+    };
+    let target_session_id = match configured {
         Ok(session_id) => session_id,
-        Err(operation) => {
-            return Err(finish_startup_failure(operation, Some(cdp), process).await);
-        }
+        Err(operation) => return Err(finish_startup_failure(operation, Some(cdp), process).await),
     };
     Ok(RunningExternalEngine {
         process,
         cdp,
         target_session_id,
         feed: live::Feed::default(),
+        world: crate::isolated::MeasurementWorld::default(),
     })
 }
 
 async fn configure_target(
     cdp: &mut CdpSession,
     state: &mut ExternalInteractiveState,
+    progressive: bool,
 ) -> Result<String, ExternalInteractiveError> {
     let mut target = cdp.attach_first_page().await?;
     let id = target
@@ -1246,6 +1360,17 @@ async fn configure_target(
         .is_some_and(|message| !message.is_empty())
     {
         state.controls.notice = Some("Could not load page");
+    } else if progressive && navigation.loader_id.is_some() {
+        // A slow image or deferred script must not hold the graphical page
+        // hostage. The live compositor stream supplies all later paints.
+        if let Ok(result) = tokio::time::timeout(
+            Duration::from_millis(350),
+            target.wait_for_event("Page.domContentEventFired"),
+        )
+        .await
+        {
+            result?;
+        }
     } else if navigation.loader_id.is_some() {
         match target.wait_for_load().await {
             Ok(_) | Err(CdpError::Timeout) => {}
@@ -1253,6 +1378,7 @@ async fn configure_target(
         }
     }
     state.hints = None;
+    state.find = None;
     state.tabs.bind(id, session.clone());
     tabs::discover(cdp).await?;
     Ok(session)
@@ -1365,13 +1491,22 @@ where
             }
             let text = if state.hybrid && state.native.is_none() {
                 let mut page = running.cdp.session(running.target_session_id.clone())?;
-                TextLayer::capture(&mut page).await.ok()
+                TextLayer::capture(&mut page, &mut running.world).await.ok()
             } else {
                 None
             };
             (data, text)
         };
     let control = TerminalTransactionControl::new(cancellation, clock, None);
+    let overlay: Option<&dyn PageOverlay> = if let Some(hints) = &state.hints {
+        Some(hints)
+    } else {
+        state
+            .find
+            .as_ref()
+            .and_then(|find| find.result.as_ref())
+            .map(|result| result as &dyn PageOverlay)
+    };
     let changed = if let Some(native) = &mut state.native {
         let rows = page_rows(state.rows);
         let decoded = tg_terminal::decode_external_frame_png_base64_controlled(
@@ -1381,8 +1516,8 @@ where
         )?;
         let mut surface = crate::graphics::fit(decoded, PixelSize::terminal(state.columns, rows))
             .map_err(ExternalFrameError::Projection)?;
-        if let Some(hints) = &state.hints {
-            hints.pixels(&mut surface, state.columns, rows);
+        if let Some(layer) = overlay {
+            layer.pixels(&mut surface, state.columns, rows);
         }
         let out = native
             .render(&surface, state.columns, rows, state.frame.max_ansi_bytes)
@@ -1395,13 +1530,10 @@ where
             .issued_generation
             .checked_add(1)
             .ok_or(ExternalInteractiveError::CounterExhausted)?;
-        let frame = state.frame.project_with_text(
-            generation,
-            &data,
-            &control,
-            text.as_ref(),
-            state.hints.as_ref(),
-        )?;
+        let frame =
+            state
+                .frame
+                .project_with_text(generation, &data, &control, text.as_ref(), overlay)?;
         writer.write_all(frame.output())?;
         !frame.is_identical()
     };
@@ -1497,7 +1629,13 @@ async fn render_view(
             View::Links(links) => {
                 links.draw(&mut output, state.columns, state.rows.saturating_sub(1))?
             }
-            View::Help => controls::draw_help(&mut output, state.columns, state.rows)?,
+            View::Help => help::draw(
+                &mut output,
+                state.columns,
+                state.rows,
+                state.frame.capabilities.color,
+                state.target.as_str() == ABOUT_BLANK,
+            )?,
         }
     }
     let mut controls = Vec::new();
@@ -1546,7 +1684,7 @@ async fn recover_if_browser_exited(
     if cancellation.is_cancelled() {
         return Err(ExternalInteractiveError::Cancelled);
     }
-    let rebuilt = open_running_engine(state, limits, cancellation).await?;
+    let rebuilt = open_running_engine(state, limits, cancellation, false).await?;
     state.invalidate_image();
     let control = TerminalTransactionControl::new(cancellation, clock, None);
     if let Err(operation) = state.frame.reset_controlled(&control) {

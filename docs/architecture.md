@@ -46,6 +46,15 @@ session. The stream stops on tab switches, focus loss and local panels. Queued f
 from a stopped stream are discarded. A bounded screenshot loop with idle backoff is
 available for Chrome versions that reject streaming and for injected event streams.
 Identical small PNG payloads skip decoding. Larger images use cell or pixel comparisons.
+The foreground renderer keeps only the newest unpainted frame. If the stream pauses
+after a burst, a deadline presents that frame. New input can bypass the deadline.
+No pacing timer is armed on an idle stream.
+
+The initial graphical view waits for DOM readiness for up to 350 ms after the
+navigation response. It can show text while images are still loading. The terminal
+input adapter detects a quit request during startup, navigation and other protocol
+waits. It keeps an ordered queue of at most 128 input events. Cancellation stops the
+pending operation before the session releases graphics and closes the browser.
 
 - **Hybrid** measures visible text in Chrome, overlays printable graphemes on the projected
   cells, reduces colors for the terminal and sends only changed cell runs. The text layer
@@ -80,6 +89,12 @@ or directly in the native pixel buffer. At selection, the helper checks visibili
 position, hit testing and the original label and destination. A valid click goes
 through CDP mouse input. A changed target cancels the action. Verification and dispatch
 are separate commands, so a page can still move between them.
+
+Page search sends the query as a separate CDP value to an isolated helper. The
+helper searches bounded text nodes, scrolls to the selected range, and sends the
+count and visible rectangles back to the terminal. The client highlights either
+the projected glyphs or the corresponding pixels. No page selection or injected
+stylesheet is required.
 
 ## Dialog handling
 

@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,10 +76,12 @@ impl Session {
         command.args(["--renderer", renderer, "--browser-executable"]);
         command.arg(browser);
         command.args(args);
-        let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
-            .collect::<String>()
-            .replace('+', "%20");
-        command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
+        if !document.is_empty() {
+            let encoded = url::form_urlencoded::byte_serialize(document.as_bytes())
+                .collect::<String>()
+                .replace('+', "%20");
+            command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
+        }
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.env(
@@ -208,6 +211,155 @@ fn kitty_background(frame: &str) -> Result<Option<[u8; 3]>, Box<dyn Error>> {
     let control = TerminalTransactionControl::new(&cancellation, &clock, None);
     let image = decode_external_frame_png_base64_controlled(&png, Default::default(), &control)?;
     Ok(image.pixels().last().map(|p| [p.red, p.green, p.blue]))
+}
+
+struct SlowServer {
+    listener: TcpListener,
+    sockets: Vec<TcpStream>,
+}
+
+impl SlowServer {
+    fn open() -> std::io::Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            sockets: Vec::new(),
+        })
+    }
+
+    fn url(&self) -> std::io::Result<String> {
+        Ok(format!("http://{}/slow", self.listener.local_addr()?))
+    }
+
+    // Keep preconnects open. Wait for the actual request without sleeping
+    // for a guessed page-load duration or responding to the wrong socket.
+    fn request(&mut self, path: &str, deadline: Instant) -> Result<TcpStream, Box<dyn Error>> {
+        let expected = format!("GET {path} ");
+        while Instant::now() < deadline {
+            match self.listener.accept() {
+                Ok((socket, _)) if self.sockets.len() < 16 => {
+                    socket.set_nonblocking(true)?;
+                    self.sockets.push(socket);
+                }
+                Ok(_) => return Err("too many connections for one navigation".into()),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut bytes = [0; 16384];
+            for index in 0..self.sockets.len() {
+                if let Ok(n) = self.sockets[index].peek(&mut bytes)
+                    && bytes[..n].starts_with(expected.as_bytes())
+                    && let Some(end) = bytes[..n].windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let mut socket = self.sockets.swap_remove(index);
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+                    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
+                    socket.read_exact(&mut bytes[..end + 4])?;
+                    return Ok(socket);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("browser did not request {path}").into())
+    }
+}
+
+#[test]
+fn ctrl_c_stops_a_navigation_while_the_server_is_still_waiting_to_respond()
+-> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut server = SlowServer::open()?;
+    let mut session = Session::open("hybrid", &browser, "", &[&server.url()?])?;
+    let socket = server.request("/slow", session.deadline)?;
+    session.until(b"Loading page")?;
+    session.deadline = Instant::now() + Duration::from_secs(5);
+    let tail = session.finish()?;
+    assert!(tail.contains("\x1b[?25h"));
+    drop(socket);
+    Ok(())
+}
+
+#[test]
+fn an_unfinished_image_does_not_delay_the_first_text_paint() -> Result<(), Box<dyn Error>> {
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut server = SlowServer::open()?;
+    let mut session = Session::open("hybrid", &browser, "", &[&server.url()?])?;
+    let mut request = server.request("/slow", session.deadline)?;
+    let document = r#"<!doctype html><body style="font:22px monospace">
+        <p id="state">Readable</p><img src="/asset">
+        <script>window.onload=()=>document.getElementById("state").textContent="Finished"</script>"#;
+    write!(
+        request,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{document}",
+        document.len()
+    )?;
+    drop(request);
+    let mut image = server.request("/asset", session.deadline)?;
+    session.deadline = Instant::now() + Duration::from_secs(6);
+    session.until(b"Readable")?;
+    image.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+    session.until(b"Finished")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
+fn help_and_command_search_can_run_before_the_browser_exists() -> Result<(), Box<dyn Error>> {
+    let none = std::env::temp_dir().join("termglide-no-such-browser");
+    let mut session = Session::open("hybrid", &none, "", &[])?;
+    session.until(b"URL (Esc)>")?;
+    session.input.write_all(b"draft")?;
+    session.until(b"draft")?;
+    session.input.write_all(b"\x1bOP\x0b")?;
+    session.until(b"Try the offline demo")?;
+    session.input.write_all(b"\x1b")?;
+    session.until(b"draft")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
+fn slow_frame_budget_still_displays_the_last_paint_and_accepts_input() -> Result<(), Box<dyn Error>>
+{
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let document = r#"<!doctype html><body style="font:22px monospace">
+        <p id="counter">Waiting</p>
+        <script>
+        document.onkeydown = event => {
+            const output = document.getElementById("counter");
+            if (event.key === "y") output.textContent = "Accepted";
+            if (event.key !== "x") return;
+            let index = 0;
+            function paint() {
+                output.textContent = "Frame " + (++index);
+                if (index < 12) requestAnimationFrame(paint);
+                else output.textContent = "Settled";
+            }
+            paint();
+        };
+        </script>"#;
+    let mut session = Session::open("hybrid", &browser, document, &["--max-fps", "2"])?;
+    session.until(b"Waiting")?;
+    session.input.write_all(b"x")?;
+    session.until(b"Settled")?;
+    session.input.write_all(b"y")?;
+    session.until(b"Accepted")?;
+    session.finish()?;
+    Ok(())
 }
 
 #[test]

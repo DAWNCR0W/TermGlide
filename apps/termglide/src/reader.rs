@@ -154,21 +154,14 @@ impl Reader {
             .saturating_sub(1)
     }
 
+    pub(crate) fn start_search(&mut self) {
+        self.outline = None;
+        self.prompt = Some(AddressBar::default());
+    }
+
     pub(crate) fn handle_input(&mut self, input: &InputEvent) -> bool {
         if let Some(prompt) = &mut self.prompt {
-            let extra = match input {
-                InputEvent::Paste(text) => text.len(),
-                InputEvent::Key {
-                    code: KeyCode::Character(ch),
-                    modifiers,
-                    ..
-                } if !modifiers.contains(Modifiers::CONTROL) => ch.len_utf8(),
-                _ => 0,
-            };
-            if prompt.text().len() + extra > MAX_QUERY_BYTES {
-                return true;
-            }
-            match prompt.edit(input) {
+            match prompt.edit_limited(input, MAX_QUERY_BYTES) {
                 Edit::Submit => {
                     let query = sanitize(prompt.text());
                     self.prompt = None;
@@ -199,7 +192,7 @@ impl Reader {
         {
             match ch {
                 '/' => {
-                    self.prompt = Some(AddressBar::default());
+                    self.start_search();
                     return true;
                 }
                 'n' | 'N' => {

@@ -42,6 +42,15 @@ fn run_limit_checks(temp_root: &Path) -> TestResult {
     // A deliberately missing path makes an accidental launch visible in the diagnostic.
     let never_launched = temp_root.join("must-not-launch-chrome");
 
+    let mut frames = chrome_command(temp_root, &never_launched);
+    frames.args(["--max-fps", "20", DATA_HTML_FIXTURE]);
+    assert_prelaunch_rejection(
+        frames,
+        "piped frame rate",
+        "--max-fps requires an interactive terminal",
+        temp_root,
+    )?;
+
     let mut tabs = chrome_command(temp_root, &never_launched);
     tabs.args(["--tab", "example.com", DATA_HTML_FIXTURE]);
     assert_prelaunch_rejection(

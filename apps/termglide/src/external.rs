@@ -475,11 +475,8 @@ pub(crate) async fn visible_text(
             return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article, headings}};
         }})()"#
     );
-    let evaluation = target.runtime_evaluate(&expression, true).await?;
-    if evaluation.exception_details.is_some() {
-        return Err(ExternalError::MissingText);
-    }
-    let value = &evaluation.result["value"];
+    let evaluation = crate::isolated::evaluate(target, &expression, true).await?;
+    let value = &evaluation["value"];
     let text = value["text"].as_str().ok_or(ExternalError::MissingText)?;
     let clipped = value["truncated"]
         .as_bool()

@@ -245,12 +245,12 @@ struct Run {
 }
 
 impl TextLayer {
-    pub(crate) async fn capture(page: &mut CdpTargetSession<'_>) -> Result<Self, CdpError> {
-        let mut reply = page.runtime_evaluate(MEASURE, true).await?;
-        if reply.exception_details.is_some() {
-            return Err(CdpError::InvalidResponse("visible text geometry"));
-        }
-        let mut layer: Self = serde_json::from_value(reply.result["value"].take())
+    pub(crate) async fn capture(
+        page: &mut CdpTargetSession<'_>,
+        world: &mut crate::isolated::MeasurementWorld,
+    ) -> Result<Self, CdpError> {
+        let mut reply = world.measure(page, MEASURE).await?;
+        let mut layer: Self = serde_json::from_value(reply["value"].take())
             .map_err(|_| CdpError::InvalidResponse("visible text geometry"))?;
         if layer.width == 0
             || layer.height == 0
@@ -535,7 +535,9 @@ mod tests {
         page.navigate(&format!("data:text/html;charset=utf-8,{encoded}"))
             .await?;
         page.wait_for_load().await?;
-        let layer = TextLayer::capture(&mut page).await?;
+        let layer =
+            TextLayer::capture(&mut page, &mut crate::isolated::MeasurementWorld::default())
+                .await?;
         assert!(!layer.runs.iter().any(|r| matches!(
             r.text.as_str(),
             "Scaled" | "Individual" | "TooWide"

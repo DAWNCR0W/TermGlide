@@ -21,12 +21,8 @@ fn color(pixel: Rgba) -> Color {
     Color::Rgb(pixel.red, pixel.green, pixel.blue)
 }
 
-impl Hints {
-    pub(in crate::external_interactive) fn cells(
-        &self,
-        surface: &mut Surface,
-        mono: bool,
-    ) -> Result<(), SurfaceError> {
+impl crate::external_interactive::PageOverlay for Hints {
+    fn cells(&self, surface: &mut Surface, mono: bool) -> Result<(), SurfaceError> {
         for (i, mark) in self
             .marks
             .iter()
@@ -60,12 +56,7 @@ impl Hints {
         Ok(())
     }
 
-    pub(in crate::external_interactive) fn pixels(
-        &self,
-        surface: &mut RgbaSurface,
-        columns: u16,
-        rows: u16,
-    ) {
+    fn pixels(&self, surface: &mut RgbaSurface, columns: u16, rows: u16) {
         let width = surface.width() as usize;
         let height = surface.height() as usize;
         let pixels = surface.pixels_mut();

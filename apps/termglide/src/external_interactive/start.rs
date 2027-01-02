@@ -6,6 +6,7 @@ use tg_core::{Cancellation, SystemClock};
 use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, TerminalTransactionControl};
 
 use super::location::Location;
+use super::tab_ui::{Command, Palette, PaletteAction};
 use super::{
     ExternalInteractiveError as Error, ExternalInteractiveExitReason as Exit,
     ExternalInteractiveState as State, InteractiveError, InteractiveEvent, View, controls, publish,
@@ -16,6 +17,14 @@ pub(super) enum Start {
     Navigate,
     Dispatch(InteractiveEvent),
     Exit(Exit),
+}
+
+fn demo(state: &mut State, key: KeyCode) -> Result<Start, Error> {
+    state.target = url::Url::parse(&crate::demo_url())?;
+    state.controls.address = None;
+    state.controls.view = View::Page;
+    state.local_keys.consume(&key);
+    Ok(Start::Navigate)
 }
 
 pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin>(
@@ -30,7 +39,17 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
     for _ in 0..limit {
         let mut out = Vec::new();
         if redraw {
-            controls::draw_help(&mut out, state.columns, state.rows)?;
+            if let Some(palette) = state.tabs.palette.as_ref() {
+                palette.draw(&mut out, state.columns, super::page_rows(state.rows))?;
+            } else {
+                super::help::draw(
+                    &mut out,
+                    state.columns,
+                    state.rows,
+                    state.frame.capabilities.color,
+                    true,
+                )?;
+            }
             redraw = false;
         }
         let mut bar = Vec::new();
@@ -60,6 +79,59 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                 redraw = true;
             }
             InteractiveEvent::Input(ShellInputEvent::Terminal(ref input)) => {
+                if let InputEvent::Key {
+                    code,
+                    kind: KeyEventKind::Press,
+                    modifiers,
+                    ..
+                } = input
+                {
+                    if matches!(code, KeyCode::Function(7)) && modifiers.is_empty() {
+                        state.tabs.palette = None;
+                        return demo(state, code.clone());
+                    }
+                    if matches!(code, KeyCode::Function(1)) {
+                        state.tabs.palette = None;
+                        state.controls.notice = None;
+                        redraw = true;
+                        continue;
+                    }
+                    if !state.tabs.multiple()
+                        && (*code == KeyCode::Function(4)
+                            || (matches!(code, KeyCode::Character('k' | 'K'))
+                                && modifiers.contains(Modifiers::CONTROL)))
+                    {
+                        state.tabs.palette = if state.tabs.palette.is_some() {
+                            None
+                        } else {
+                            Some(Palette::startup())
+                        };
+                        redraw = true;
+                        continue;
+                    }
+                }
+                if let Some(palette) = state.tabs.palette.as_mut() {
+                    match palette.input(input, super::page_rows(state.rows)) {
+                        PaletteAction::Ignore => continue,
+                        PaletteAction::Redraw => {
+                            redraw = true;
+                            continue;
+                        }
+                        PaletteAction::Run(Command::Quit) => return Ok(Start::Exit(Exit::Quit)),
+                        PaletteAction::Run(Command::Demo) => {
+                            state.tabs.palette = None;
+                            return demo(state, KeyCode::Enter);
+                        }
+                        PaletteAction::Run(Command::Address) => {
+                            state.controls.address.get_or_insert_default();
+                        }
+                        PaletteAction::Run(_) | PaletteAction::Cancel => {}
+                    }
+                    state.tabs.palette = None;
+                    state.controls.notice = None;
+                    redraw = true;
+                    continue;
+                }
                 match input {
                     InputEvent::Key {
                         kind: KeyEventKind::Release,
@@ -79,7 +151,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         modifiers,
                         ..
                     } if modifiers.contains(Modifiers::CONTROL) => {
-                        state.controls.address = Some(Location::default());
+                        state.controls.address.get_or_insert_default().edit(input);
                         continue;
                     }
                     InputEvent::Key {
@@ -91,7 +163,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         code, modifiers, ..
                     } if modifiers.contains(Modifiers::ALT)
                         || (modifiers.contains(Modifiers::CONTROL)
-                            && !matches!(code, KeyCode::Character('u' | 'U'))) =>
+                            && !matches!(code, KeyCode::Character('u' | 'U' | 'a' | 'A'))) =>
                     {
                         return Ok(Start::Dispatch(event));
                     }

@@ -21,6 +21,8 @@ pub(super) enum Command {
     Reader,
     Links,
     Hints,
+    Find,
+    Demo,
     Back,
     Forward,
     Reload,
@@ -221,6 +223,18 @@ pub(super) fn can_show_warning(cols: u16, rows: u16) -> bool {
 }
 
 impl Palette {
+    pub(super) fn startup() -> Self {
+        let mut palette = Self::new(&[], 0, false);
+        palette.items.retain(|item| {
+            matches!(
+                item.command,
+                Command::Address | Command::Demo | Command::Help | Command::Quit
+            )
+        });
+        palette.filter();
+        palette
+    }
+
     pub(super) fn confirming(&self) -> bool {
         self.confirm_unload
     }
@@ -256,6 +270,7 @@ impl Palette {
             ),
             (Address, "Open address", "Ctrl+L", "주소 검색"),
             (Reader, "Read page", "F2", "읽기 본문"),
+            (Find, "Find on page", "Ctrl+F", "페이지 찾기 검색"),
             (Links, "Browse links", "F3", "링크"),
             (
                 Hints,
@@ -268,6 +283,7 @@ impl Palette {
             (Reload, "Reload", "Ctrl+R", "새로고침"),
             (ZoomIn, "Zoom in", "+", "확대"),
             (ZoomOut, "Zoom out", "-", "축소"),
+            (Demo, "Try the offline demo", "F7", "example 데모 예제"),
             (Help, "Show shortcuts", "F1", "도움말 단축키"),
             (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
         ] {
