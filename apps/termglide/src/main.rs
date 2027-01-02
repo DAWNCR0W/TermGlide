@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -996,7 +997,14 @@ fn dispatch_external_output(
         },
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
-            DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
+            DumpFormat::Dom => {
+                let html = page.outer_html()?;
+                if io::stdout().is_terminal() {
+                    write_stdout(terminal_text(html, false).as_bytes())
+                } else {
+                    write_stdout(html.as_bytes())
+                }
+            }
             DumpFormat::Text | DumpFormat::Markdown => write_text(),
             DumpFormat::Links => write_json_stdout(&page.links, maximum),
             DumpFormat::Accessibility => {
@@ -1023,12 +1031,40 @@ fn write_stdout(bytes: &[u8]) -> Result<(), AppError> {
 }
 
 fn write_json_stdout<T: Serialize>(value: &T, maximum: usize) -> Result<(), AppError> {
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
-    if bytes.len() > maximum {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    let safe = if io::stdout().is_terminal() {
+        terminal_text(&text, true)
+    } else {
+        Cow::Borrowed(text.as_str())
+    };
+    if safe.len() > maximum {
         return Err(AppError::OutputLimit { maximum });
     }
-    write_stdout(&bytes)
+    write_stdout(safe.as_bytes())
+}
+
+// HTML can contain literal terminal controls. JSON escapes C0 already but can
+// still contain C1 and directional controls. Retain exact values in JSON.
+fn terminal_text(text: &str, json: bool) -> Cow<'_, str> {
+    let control = |ch: char| {
+        (ch.is_control() && !matches!(ch, '\n' | '\t'))
+            || matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+    };
+    if !text.chars().any(control) {
+        return Cow::Borrowed(text);
+    }
+    let mut safe = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !control(ch) {
+            safe.push(ch);
+        } else if json {
+            safe.push_str(&format!("\\u{:04x}", u32::from(ch)));
+        } else {
+            safe.push(' ');
+        }
+    }
+    Cow::Owned(safe)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
@@ -1208,6 +1244,19 @@ mod tests {
         external_default_viewport, external_output_kind, should_enter_interactive,
         should_prefer_quadrant,
     };
+
+    #[test]
+    fn tty_documents_cannot_apply_terminal_controls_and_json_round_trips()
+    -> Result<(), Box<dyn Error>> {
+        let text = "한글\ttext\n\x1b[2J\u{9b}3m\u{202e}end";
+        let plain = super::terminal_text(text, false);
+        assert_eq!(plain, "한글\ttext\n [2J 3m end");
+        let encoded = serde_json::to_string(text)?;
+        let safe = super::terminal_text(&encoded, true);
+        assert!(!safe.contains(['\x1b', '\u{9b}', '\u{202e}']));
+        assert_eq!(serde_json::from_str::<String>(&safe)?, text);
+        Ok(())
+    }
 
     #[test]
     fn cli_contract_parses_global_and_automation_commands() -> Result<(), Box<dyn Error>> {

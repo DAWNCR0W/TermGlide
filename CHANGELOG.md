@@ -11,6 +11,10 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Save a viewport or full-page PNG, dump Markdown or links, and use CSS selectors
+  to wait for dynamic content or extract a single visible region.
+- Inspect the loaded page's title, HTTP status and dimensions without taking a screenshot.
+  Structured outputs use a 1280 × 800 viewport unless overridden.
 - Search the graphical page with `Ctrl-F`, including words across inline tags.
 - Open a built-in offline demo with `--demo` or `F7`. Use the local command menu
   before launching Chrome.
@@ -26,6 +30,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Stop Chrome and clean up temporary profiles when a scripted command is interrupted.
+  Keep terminal control sequences in HTML out of interactive output.
 - Show readable page content while slow resources are loading. Respond to `Ctrl-C`
   during browser startup and navigation, including an unanswered HTTP request.
 - Measure terminal text and read page content in an isolated execution context so

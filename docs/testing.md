@@ -91,6 +91,19 @@ The live terminal test is Unix-only. It uses an actual PTY and local Chrome, che
 protocol framing, image cleanup, Korean text, keyboard and mouse updates, and terminal
 restoration. It does not require a graphical desktop or a separate emulator installation.
 
+## Scripted outputs
+
+```console
+cargo test --locked -p termglide --test external_cli_dom --test external_cli_inspect_chrome
+cargo test --locked -p termglide --test external_cli_limits --test external_cli_recovery_chrome
+cargo test --locked -p tg-browser --test loopback_http
+```
+
+The CLI fixtures exercise delayed selectors, extraction with a hidden first match,
+Unicode Markdown, full-page PNG dimensions and preservation of a previous file on
+quota failure. Unix tests send SIGTERM to a CLI child while its HTTP request is
+pending and check profile removal. Chrome tests use local documents and loopback
+servers. Idle speculative connections must not hold up a real page request.
 
 ## Background resource checks
 

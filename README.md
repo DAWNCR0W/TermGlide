@@ -203,19 +203,54 @@ Use `--renderer halfblock` or `--renderer cells` if your font lacks the block gl
 ## Automation
 
 When piped, `termglide --reader URL` writes the same plain text as `dump --format text`.
-A text dump over the output limit fails before writing any partial text.
+Use `--select` to extract one visible region, or `--wait-for` to wait for a page update.
 
 ```console
 termglide dump --format text https://example.com
+termglide dump --format markdown --select article https://github.com/DAWNCR0W/TermGlide
+termglide dump --format links --select main https://example.com
 termglide inspect https://example.com
 termglide dump --format dom https://example.com
 termglide dump --format accessibility https://example.com
+termglide snapshot --format png --output page.png https://example.com
+termglide snapshot --format png --full-page --wait-for h1 --output full.png https://example.com
 termglide snapshot --format ansi --output page.ansi https://example.com
 termglide --renderer kitty snapshot --format ansi --output page.kitty https://example.com
 termglide --renderer sixel snapshot --format ansi --output page.six https://example.com
 ```
 
-Run `termglide --help` for the complete CLI contract.
+### Document output
+
+- `inspect` returns JSON. The original `url`, `browser` and `engine` fields remain.
+  The `page` object adds the title, final HTTP(S) URL, HTTP status when available,
+  language, content type, viewport and document dimensions, device scale and link count.
+- `dump --format links` returns an ordered JSON array of `url`, `origin` and `label`
+  entries. It uses the same visibility checks and bounds as the link picker.
+- `dump --format markdown` preserves headings, links, lists, fenced code, quotes and
+  simple tables. It uses image descriptions and skips scripts and editable controls.
+  The scan covers up to 20,000 nodes, 64 levels, 64 table columns and 1,048,576 text
+  units. Output is capped at 1 MiB. Exceeding a limit fails the export.
+- `dump --select CSS` works with `text`, `markdown`, `links` and `dom`. It waits for
+  the first rendered match in the main document. Combine it with `--wait-for CSS`
+  to check a separate readiness condition. An element can be below the fold.
+- `--wait-for` is also available for snapshots, inspection and pipes. The wait starts
+  after the initial load. Each selector is limited to 2,048 bytes and its first 4,096
+  matches. Use `--wait-timeout-ms` to adjust the 10,000 ms wait (1–120,000 ms).
+  Invalid selectors exit with code 2. A missed deadline exits with code 15.
+
+Document output and PNGs use a 1280 × 800 viewport by default. Override it with
+`--viewport WIDTHxHEIGHT`. Cell and ANSI output still follow terminal geometry.
+`--full-page` is available for PNGs and captures the current scrollable document.
+It does not scroll to trigger lazy loading. The scaled image is limited to
+16,384 pixels on either side and 16,777,216 pixels in total. The CDP transport
+and `--data-limit` can impose a smaller bound.
+
+Quota failures do not publish a partial result. Snapshots replace the destination
+only after a successful capture. Terminal output filters control characters in HTML.
+Pipe a DOM dump to a file to keep the original markup. URLs, HTML and accessibility
+trees may contain sensitive content. Review them before sharing.
+
+Run `termglide --help`, `termglide dump --help` or `termglide snapshot --help` for options.
 
 ## Configuration
 
