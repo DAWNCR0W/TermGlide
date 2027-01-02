@@ -21,6 +21,13 @@ errors stop immediately. The tests themselves run once. The Chrome integration c
 is required for promotion to main. On macOS run `bash .github/scripts/test-sign-macos.sh`
 to test signing with mock tools and no distribution credentials.
 
+The quality and release workflows both run the local packaging action. It checks
+the archive contents, checksum, executable bytes, CLI version and help on the
+target operating system. On Linux and Windows, quality jobs also use the extracted
+application to read the built-in demo and verify English and Korean page text.
+To repeat the browser check with an extracted executable, run
+`./termglide --ui-language ko --reader --demo | grep '그림과 한글'`.
+
 ## Dependency checks
 
 Before publishing, use [cargo-audit](https://rustsec.org/) with a current advisory

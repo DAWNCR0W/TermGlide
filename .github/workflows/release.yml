@@ -51,7 +51,10 @@ jobs:
         run: |
           set -euo pipefail
           actual="$(./target/release/termglide --version)"
-          [[ "$RELEASE_TAG" == "v${actual#termglide }" ]]
+          if [[ "$RELEASE_TAG" != "v${actual#termglide }" ]]; then
+            echo 'Release tag and executable version do not match' >&2
+            exit 1
+          fi
       - name: Sign and notarize the Apple Silicon binary when configured
         if: runner.os == 'macOS'
         shell: bash
@@ -62,24 +65,8 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: bash .github/scripts/sign-macos.sh target/release/termglide
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          set -e
-          archive="termglide-${{ matrix.dist }}.${{ matrix.ext }}"
-          tar -czf "$archive" -C target/release termglide
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            shasum -a 256 "$archive" > "SHA256SUMS-${{ matrix.dist }}"
-          else
-            sha256sum "$archive" > "SHA256SUMS-${{ matrix.dist }}"
-          fi
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $archive = "termglide-${{ matrix.dist }}.${{ matrix.ext }}"
-          Compress-Archive -Path "target/release/termglide.exe" -DestinationPath $archive
-          (Get-FileHash -Algorithm SHA256 $archive).Hash + "  " + $archive | Out-File -Encoding ascii "SHA256SUMS-${{ matrix.dist }}"
+      - name: Verify packages before upload
+        uses: ./.github/actions/package
       - name: Attach binaries to release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
