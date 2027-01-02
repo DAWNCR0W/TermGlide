@@ -208,7 +208,7 @@ Use `--select` to extract one visible region, or `--wait-for` to wait for a page
 ```console
 termglide dump --format text https://example.com
 termglide dump --format markdown --select article https://github.com/DAWNCR0W/TermGlide
-termglide dump --format links --select main https://example.com
+termglide dump --format links --select body https://example.com
 termglide inspect https://example.com
 termglide dump --format dom https://example.com
 termglide dump --format accessibility https://example.com
