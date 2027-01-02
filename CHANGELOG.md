@@ -4,6 +4,11 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ## Unreleased
 
+### Security
+
+- Update `serde_json` and `url` to patched releases, and refresh the locked
+  `rustix`, Serde, `chacha20` and `pin-project-lite` versions.
+
 ### Added
 
 - Search the graphical page with `Ctrl-F`, including words across inline tags.

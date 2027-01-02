@@ -21,6 +21,14 @@ errors stop immediately. The tests themselves run once. The Chrome integration c
 is required for promotion to main. On macOS run `bash .github/scripts/test-sign-macos.sh`
 to test signing with mock tools and no distribution credentials.
 
+## Dependency checks
+
+Before publishing, use [cargo-audit](https://rustsec.org/) with a current advisory
+database. Run `cargo audit --deny warnings` from the repository root to check
+`Cargo.lock`, including transitive dependencies and yanked releases. Check the
+maintained Rust version with `cargo check --locked --workspace --all-targets`
+after updating dependency versions.
+
 ## Browser runtime check
 
 Run the public diagnostic and confirm `external_chrome.status` is `ready`:

@@ -336,6 +336,10 @@ fn slow_frame_budget_still_displays_the_last_paint_and_accepts_input() -> Result
         Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    // Use disjoint glyphs for the last frame. Chrome can coalesce the
+    // intermediate paints. In a direct Waiting -> Settled transition the
+    // fourth 't' is unchanged, so a valid ANSI diff contains "Set" and "led"
+    // separated by cursor movement instead of a contiguous "Settled".
     let document = r#"<!doctype html><body style="font:22px monospace">
         <p id="counter">Waiting</p>
         <script>
@@ -347,17 +351,17 @@ fn slow_frame_budget_still_displays_the_last_paint_and_accepts_input() -> Result
             function paint() {
                 output.textContent = "Frame " + (++index);
                 if (index < 12) requestAnimationFrame(paint);
-                else output.textContent = "Settled";
+                else output.textContent = "SETTLED";
             }
             paint();
         };
         </script>"#;
     let mut session = Session::open("hybrid", &browser, document, &["--max-fps", "2"])?;
-    session.until(b"Waiting")?;
+    session.repaint("hybrid", "Waiting", [0; 3], "")?;
     session.input.write_all(b"x")?;
-    session.until(b"Settled")?;
+    session.repaint("hybrid", "SETTLED", [0; 3], "")?;
     session.input.write_all(b"y")?;
-    session.until(b"Accepted")?;
+    session.repaint("hybrid", "Accepted", [0; 3], "")?;
     session.finish()?;
     Ok(())
 }
