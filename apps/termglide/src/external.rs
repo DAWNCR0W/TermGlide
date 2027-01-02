@@ -440,6 +440,7 @@ async fn render_connected_session(
 pub(crate) struct VisibleText {
     pub text: String,
     pub article_start: Option<String>,
+    pub headings: Vec<(u8, String)>,
 }
 
 /// Read rendered text without sending an unbounded string over CDP. The reader
@@ -461,14 +462,24 @@ pub(crate) async fn visible_text(
             // A single rendered article is a useful entry point on long pages.
             // Keep the full document so Home, search and scrolling still reach the navigation.
             let article = '';
+            const headings = [];
             if ({reader}) {{
                 const articles = document.getElementsByTagName('article');
                 if (articles.length === 1 && articles[0].getClientRects().length) {{
                     const body = articles[0].innerText.trim();
                     if (body.length >= 160) article = body.slice(0, 96).toWellFormed();
                 }}
+                const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]');
+                for (let i = 0; i < nodes.length && i < 400 && headings.length < 200; i++) {{
+                    const node = nodes[i];
+                    if (!node.checkVisibility({{checkOpacity: true, checkVisibilityCSS: true}})) continue;
+                    const label = node.innerText?.trim();
+                    if (!label || label.length > 256) continue;
+                    const level = Number(node.getAttribute('aria-level') || node.localName[1]);
+                    headings.push([level >= 1 && level <= 6 ? Math.floor(level) : 2, label.toWellFormed()]);
+                }}
             }}
-            return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article}};
+            return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article, headings}};
         }})()"#
     );
     let evaluation = target.runtime_evaluate(&expression, true).await?;
@@ -485,9 +496,22 @@ pub(crate) async fn visible_text(
         .as_str()
         .filter(|anchor| reader && !anchor.is_empty() && anchor.len() <= 384)
         .map(str::to_owned);
+    let headings = value["headings"]
+        .as_array()
+        .filter(|_| reader)
+        .into_iter()
+        .flatten()
+        .take(200)
+        .filter_map(|entry| {
+            let level = entry[0].as_u64().filter(|n| (1..=6).contains(n))?;
+            let label = entry[1].as_str().filter(|s| s.len() <= 1024)?;
+            Some((level as u8, label.to_owned()))
+        })
+        .collect();
     Ok(VisibleText {
         text,
         article_start,
+        headings,
     })
 }
 

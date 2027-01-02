@@ -74,6 +74,7 @@ impl ExternalInteractiveState {
             Ok(snapshot) if !snapshot.text.trim().is_empty() => {
                 let mut reader =
                     Reader::new(&snapshot.text, self.columns, self.rows.saturating_sub(1));
+                reader.set_headings(&snapshot.headings);
                 if let Some(article) = snapshot.article_start {
                     reader.jump_to_article(&article);
                 }
@@ -357,6 +358,22 @@ async fn route_input(
             Edit::Redraw => Ok(Action::Controls),
             Edit::None => Ok(Action::Ignore),
         };
+    }
+    if matches!(input, InputEvent::Key {
+        code: KeyCode::Character('r' | 'R'), modifiers, kind: KeyEventKind::Press, ..
+    } if *modifiers == Modifiers::CONTROL)
+        && let View::Reader(reader) = &mut state.controls.view
+    {
+        let mut target = engine.cdp.session(engine.target_session_id.clone())?;
+        let budget = state.frame.max_ansi_bytes.min(128 * 1024);
+        match visible_text(&mut target, budget, true).await {
+            Ok(snapshot) if !snapshot.text.trim().is_empty() => {
+                reader.refresh(&snapshot.text, &snapshot.headings);
+                state.controls.notice = None;
+            }
+            _ => state.controls.notice = Some("Could not refresh reader"),
+        }
+        return Ok(Action::Render);
     }
     // Leave printable keys to the active panel (including its search field),
     // while keeping terminal-level navigation available from every panel.
