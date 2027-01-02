@@ -27,6 +27,7 @@ pub(super) enum Command {
     Hints,
     Find,
     Demo,
+    Language,
     Back,
     Forward,
     Reload,
@@ -71,10 +72,13 @@ pub(super) fn fit(text: &str, width: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-fn prompt(text: &str, width: usize) -> String {
+fn prompt(text: &str, width: usize, ui: crate::UiLanguage) -> String {
     let query = clean(text);
     if query.is_empty() {
-        return fit("/ Search tabs & commands", width);
+        return fit(
+            ui.pick("/ Search tabs & commands", "/ 탭과 명령 검색"),
+            width,
+        );
     }
     if width < 4 {
         return fit(&query, width);
@@ -208,6 +212,7 @@ impl Item {
 }
 
 pub(super) struct Palette {
+    language: crate::UiLanguage,
     items: Vec<Item>,
     visible: Vec<usize>,
     selected: usize,
@@ -222,17 +227,24 @@ const WARNING: &[&str] = &[
     "Y  Unload     Esc  Cancel",
 ];
 
-pub(super) fn can_show_warning(cols: u16, rows: u16) -> bool {
-    usize::from(rows) >= WARNING.len() && WARNING.iter().all(|line| line.len() <= usize::from(cols))
+pub(super) fn can_show_warning(cols: u16, rows: u16, ui: crate::UiLanguage) -> bool {
+    usize::from(rows) >= WARNING.len()
+        && WARNING
+            .iter()
+            .all(|line| ui.label(line).width() <= usize::from(cols))
 }
 
 impl Palette {
-    pub(super) fn startup() -> Self {
-        let mut palette = Self::new(&[], 0, false);
+    pub(super) fn startup(language: crate::UiLanguage) -> Self {
+        let mut palette = Self::new(&[], 0, false, language);
         palette.items.retain(|item| {
             matches!(
                 item.command,
-                Command::Address | Command::Demo | Command::Help | Command::Quit
+                Command::Address
+                    | Command::Demo
+                    | Command::Language
+                    | Command::Help
+                    | Command::Quit
             )
         });
         palette.filter();
@@ -243,7 +255,12 @@ impl Palette {
         self.confirm_unload
     }
 
-    pub(super) fn new(titles: &[String], active: usize, can_reopen: bool) -> Self {
+    pub(super) fn new(
+        titles: &[String],
+        active: usize,
+        can_reopen: bool,
+        language: crate::UiLanguage,
+    ) -> Self {
         use Command::*;
         let mut items = Vec::new();
         for (index, title) in titles.iter().enumerate() {
@@ -255,9 +272,14 @@ impl Palette {
             };
             items.push(Item::new(
                 Switch(index),
-                format!("Tab {}  {}{marker}", index + 1, clean(title)),
+                format!(
+                    "{} {}  {}{marker}",
+                    language.pick("Tab", "탭"),
+                    index + 1,
+                    clean(title)
+                ),
                 hint,
-                "탭 전환",
+                "tab 탭 전환",
             ));
         }
         for (command, title, hint, keywords) in [
@@ -297,6 +319,12 @@ impl Palette {
             (ZoomIn, "Zoom in", "+", "확대"),
             (ZoomOut, "Zoom out", "-", "축소"),
             (Demo, "Try the offline demo", "F7", "example 데모 예제"),
+            (
+                Language,
+                language.pick("한국어로 전환", "Use English"),
+                "",
+                "English Korean language 한국어 영어 언어",
+            ),
             (Help, "Show shortcuts", "F1", "도움말 단축키"),
             (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
         ] {
@@ -305,10 +333,17 @@ impl Palette {
                 && (command != MoveLeft || active > 0)
                 && (command != MoveRight || active + 1 < titles.len())
             {
-                items.push(Item::new(command, title.into(), hint.into(), keywords));
+                let mut item = Item::new(command, title.into(), hint.into(), keywords);
+                item.title = language.label(title).to_owned();
+                if item.title != title {
+                    item.search.push(' ');
+                    item.search.push_str(&item.title.to_lowercase());
+                }
+                items.push(item);
             }
         }
         Self {
+            language,
             visible: (0..items.len()).collect(),
             selected: active.min(titles.len().saturating_sub(1)),
             items,
@@ -476,24 +511,32 @@ impl Palette {
         for row in 0..rows {
             write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
             if self.confirm_unload {
-                let lines = if can_show_warning(cols, rows) {
+                let lines = if can_show_warning(cols, rows, self.language) {
                     WARNING
                 } else {
                     &["Resize to show warning", "Esc  Cancel"]
                 };
                 if let Some(line) = lines.get(usize::from(row)) {
-                    write!(out, "{}", fit(line, width))?;
+                    write!(out, "{}", fit(self.language.label(line), width))?;
                 }
                 continue;
             }
             if row == 0 {
-                write!(out, "\x1b[1m{}\x1b[0m", prompt(self.query.text(), width))?;
+                write!(
+                    out,
+                    "\x1b[1m{}\x1b[0m",
+                    prompt(self.query.text(), width, self.language)
+                )?;
                 continue;
             }
             let position = first + usize::from(row) - 1;
             let Some(&index) = self.visible.get(position) else {
                 if position == 0 {
-                    write!(out, "{}", fit("No matches", width))?;
+                    write!(
+                        out,
+                        "{}",
+                        fit(self.language.pick("No matches", "검색 결과 없음"), width)
+                    )?;
                 }
                 continue;
             };
@@ -536,6 +579,31 @@ mod tests {
     }
 
     #[test]
+    fn language_switch_does_not_localize_web_content_or_hide_the_warning() -> io::Result<()> {
+        let mut menu = Palette::new(
+            &["New tab".into(), "Docs".into()],
+            0,
+            false,
+            crate::UiLanguage::Ko,
+        );
+        let mut out = Vec::new();
+        menu.draw(&mut out, 80, 34)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("탭 1  New tab"));
+        assert!(text.contains("새 탭"));
+        assert!(text.contains("Use English"));
+        menu.input(&InputEvent::Paste("unload".into()), 16);
+        menu.input(&key(KeyCode::Enter), 16);
+        assert!(menu.confirming());
+        out.clear();
+        menu.draw(&mut out, 80, 16)?;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("방문 기록이 사라집니다"));
+        assert!(!can_show_warning(10, 16, crate::UiLanguage::Ko));
+        Ok(())
+    }
+
+    #[test]
     fn strip_and_mouse_agree_on_every_column() -> io::Result<()> {
         let titles = vec!["한글 🚲".to_owned(); 16];
         for cols in 1..=120 {
@@ -560,8 +628,13 @@ mod tests {
 
     #[test]
     fn search_can_use_a_host_absent_from_the_tab_title() {
-        let mut palette = Palette::new(&["Inbox".into(), "Docs".into()], 0, false)
-            .with_hosts([Some("example.org"), Some("guides.test")].into_iter());
+        let mut palette = Palette::new(
+            &["Inbox".into(), "Docs".into()],
+            0,
+            false,
+            crate::UiLanguage::En,
+        )
+        .with_hosts([Some("example.org"), Some("guides.test")].into_iter());
         palette.input(&InputEvent::Paste("guides.test".to_owned()), 8);
         assert!(matches!(
             palette.input(&key(KeyCode::Enter), 8),
@@ -571,13 +644,18 @@ mod tests {
 
     #[test]
     fn a_contiguous_title_beats_independent_tab_and_title_matches() {
-        let mut palette = Palette::new(&["Chapter A".into(), "Chapter B".into()], 0, false);
+        let mut palette = Palette::new(
+            &["Chapter A".into(), "Chapter B".into()],
+            0,
+            false,
+            crate::UiLanguage::En,
+        );
         palette.input(&InputEvent::Paste("chapter b".into()), 8);
         assert!(matches!(
             palette.input(&key(KeyCode::Enter), 8),
             PaletteAction::Run(Command::Switch(1))
         ));
-        let mut palette = Palette::new(&["Close document".into()], 0, false);
+        let mut palette = Palette::new(&["Close document".into()], 0, false, crate::UiLanguage::En);
         palette.input(&InputEvent::Paste("close".into()), 8);
         assert!(matches!(
             palette.input(&key(KeyCode::Enter), 8),
@@ -590,7 +668,7 @@ mod tests {
         let titles = vec!["\x1b]0;title\x07\u{202e}\u{2067}한글".to_owned()];
         let mut out = Vec::new();
         strip(&mut out, &titles, 0, 40, 15)?;
-        Palette::new(&titles, 0, false).draw(&mut out, 40, 8)?;
+        Palette::new(&titles, 0, false, crate::UiLanguage::En).draw(&mut out, 40, 8)?;
         let text = String::from_utf8_lossy(&out);
         assert!(!text.contains("\x1b]"));
         assert!(!text.contains(['\x07', '\u{202e}', '\u{2067}']));
@@ -600,13 +678,13 @@ mod tests {
 
     #[test]
     fn narrow_prompt_keeps_complete_graphemes_and_newest_text() {
-        assert_eq!(prompt("한글 검색", 7), "/ …검색");
-        assert_eq!(prompt("AB", 4), "/ AB");
+        assert_eq!(prompt("한글 검색", 7, crate::UiLanguage::En), "/ …검색");
+        assert_eq!(prompt("AB", 4, crate::UiLanguage::En), "/ AB");
     }
 
     #[test]
     fn clicking_a_scrolled_result_runs_the_displayed_command() -> io::Result<()> {
-        let mut palette = Palette::new(&[], 0, false);
+        let mut palette = Palette::new(&[], 0, false, crate::UiLanguage::En);
         palette.input(&key(KeyCode::PageDown), 4);
         let mut out = Vec::new();
         palette.draw(&mut out, 50, 4)?;
@@ -627,7 +705,12 @@ mod tests {
 
     #[test]
     fn unloading_requires_a_separate_explicit_keypress() -> io::Result<()> {
-        let mut menu = Palette::new(&["one".into(), "two".into()], 0, false);
+        let mut menu = Palette::new(
+            &["one".into(), "two".into()],
+            0,
+            false,
+            crate::UiLanguage::En,
+        );
         menu.input(&InputEvent::Paste("메모리".into()), 6);
         assert!(matches!(
             menu.input(&key(KeyCode::Enter), 6),
@@ -648,7 +731,7 @@ mod tests {
             menu.input(&key(KeyCode::Character('y')), 6),
             PaletteAction::Run(Command::Unload)
         ));
-        assert!(!can_show_warning(30, 3));
+        assert!(!can_show_warning(30, 3, crate::UiLanguage::En));
         Ok(())
     }
 
@@ -662,13 +745,13 @@ mod tests {
             ("ctrl+w", Command::Close),
             ("복원", Command::Reopen),
         ] {
-            let mut palette = Palette::new(&titles, 0, true);
+            let mut palette = Palette::new(&titles, 0, true, crate::UiLanguage::En);
             palette.input(&InputEvent::Paste(query.to_owned()), 6);
             assert!(
                 matches!(palette.input(&key(KeyCode::Enter),6), PaletteAction::Run(result) if result == command)
             );
         }
-        let mut palette = Palette::new(&titles, 0, false);
+        let mut palette = Palette::new(&titles, 0, false, crate::UiLanguage::En);
         palette.input(&InputEvent::Paste("복원".to_owned()), 6);
         assert!(matches!(
             palette.input(&key(KeyCode::Enter), 6),

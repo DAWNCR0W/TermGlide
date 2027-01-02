@@ -120,12 +120,18 @@ impl Links {
         self.selected / page * page
     }
 
-    pub(crate) fn status(&self) -> String {
+    pub(crate) fn status(&self, language: crate::UiLanguage) -> String {
         let position = if self.visible.is_empty() {
             0
         } else {
             self.selected + 1
         };
+        if language == crate::UiLanguage::Ko {
+            return format!(
+                "링크 {position}/{}  Esc 뒤로  Enter 열기  입력으로 검색  ↑↓ 이동  Ctrl-C 종료",
+                self.visible.len()
+            );
+        }
         format!(
             "Links {position}/{}  Esc Back  Ctrl-C Quit  Enter Open  Type to filter  Up/Down  PgUp/PgDn",
             self.visible.len()
@@ -211,20 +217,34 @@ impl Links {
         }
     }
 
-    pub(crate) fn draw(&self, out: &mut Vec<u8>, columns: u16, rows: u16) -> io::Result<()> {
+    pub(crate) fn draw(
+        &self,
+        out: &mut Vec<u8>,
+        columns: u16,
+        rows: u16,
+        language: crate::UiLanguage,
+    ) -> io::Result<()> {
         let width = usize::from(columns);
         let header = usize::from(rows > 1);
         let first = self.first(rows);
         for row in 0..usize::from(rows) {
             if row < header {
-                self.filter.draw_prompt(out, 1, columns, "Filter> ")?;
+                self.filter
+                    .draw_prompt(out, 1, columns, language.pick("Filter> ", "필터> "))?;
                 continue;
             }
             write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
             let position = first + row - header;
             let Some(&index) = self.visible.get(position) else {
                 if position == 0 {
-                    write!(out, "{}", fit("No matching links", width))?;
+                    write!(
+                        out,
+                        "{}",
+                        fit(
+                            language.pick("No matching links", "일치하는 링크 없음"),
+                            width
+                        )
+                    )?;
                 }
                 continue;
             };
@@ -326,14 +346,14 @@ mod tests {
         .ok_or_else(|| io::Error::other("missing link"))?;
         let links = Links::new(vec![link]);
         let mut out = Vec::new();
-        links.draw(&mut out, 100, 2)?;
+        links.draw(&mut out, 100, 2, crate::UiLanguage::En)?;
         let line = String::from_utf8_lossy(&out);
         assert!(line.contains("https://example.org:8443  가[2J나 끝"));
         assert!(!line.contains("hidden") && !line.contains("secret"));
         assert!(
             !line.contains("\x1b[2J") && !line.contains('\u{202e}') && !line.contains('\u{9b}')
         );
-        assert!(links.status().contains("Ctrl-C Quit"));
+        assert!(links.status(crate::UiLanguage::En).contains("Ctrl-C Quit"));
         Ok(())
     }
 
@@ -421,7 +441,7 @@ mod tests {
         for columns in 0..4 {
             for rows in 0..3 {
                 let mut out = Vec::new();
-                links.draw(&mut out, columns, rows)?;
+                links.draw(&mut out, columns, rows, crate::UiLanguage::En)?;
                 if rows > 0 && columns > 0 {
                     assert!(String::from_utf8_lossy(&out).contains("\x1b[7m"));
                 }

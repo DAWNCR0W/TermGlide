@@ -200,14 +200,14 @@ impl AddressBar {
         let (before, after) = self.text.split_at(self.cursor);
         let current = after.graphemes(true).next().unwrap_or("");
         let cursor_width = current.width().max(1);
-        let prefix = if columns >= label.len() + cursor_width {
+        let prefix = if columns >= label.width() + cursor_width {
             label
         } else if columns >= 2 + cursor_width {
             "> "
         } else {
             ""
         };
-        let mut available = columns - prefix.len();
+        let mut available = columns - prefix.width();
         if self.selected {
             // Keep the scheme and host visible even for very long URLs.
             let clipped = self.text.width() > available;

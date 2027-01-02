@@ -63,18 +63,18 @@ impl Tab {
             visited: 0,
         }
     }
-    fn label(&self) -> String {
-        let title = self.display_name();
+    fn label(&self, ui: crate::UiLanguage) -> String {
+        let title = self.display_name(ui);
         if self.id.is_none() {
-            format!("{title} (idle)")
+            format!("{title} ({})", ui.pick("idle", "대기"))
         } else if self.frozen {
-            format!("{title} (paused)")
+            format!("{title} ({})", ui.pick("paused", "정지"))
         } else {
             title
         }
     }
 
-    fn display_name(&self) -> String {
+    fn display_name(&self, ui: crate::UiLanguage) -> String {
         let host = self.url.host_str().unwrap_or_default();
         if !self.title.is_empty()
             && (host.is_empty() || !self.title.starts_with(host))
@@ -89,9 +89,9 @@ impl Tab {
         self.url
             .host_str()
             .unwrap_or(match self.url.scheme() {
-                "data" => "Data page",
-                "file" => "Local file",
-                _ => "New tab",
+                "data" => ui.label("Data page"),
+                "file" => ui.label("Local file"),
+                _ => ui.label("New tab"),
             })
             .to_owned()
     }
@@ -165,8 +165,8 @@ impl Tabs {
         screen_rows - u16::from(self.entries.len() > 1 && screen_rows >= 4)
     }
 
-    fn titles(&self) -> Vec<String> {
-        self.entries.iter().map(Tab::label).collect()
+    fn titles(&self, ui: crate::UiLanguage) -> Vec<String> {
+        self.entries.iter().map(|tab| tab.label(ui)).collect()
     }
 
     fn recent(&self) -> Option<usize> {
@@ -207,9 +207,10 @@ impl Tabs {
         out: &mut Vec<u8>,
         columns: u16,
         screen_rows: u16,
+        ui: crate::UiLanguage,
     ) -> std::io::Result<()> {
         if self.rows(screen_rows) < screen_rows {
-            tab_ui::strip(out, &self.titles(), self.active, columns, screen_rows)?;
+            tab_ui::strip(out, &self.titles(ui), self.active, columns, screen_rows)?;
         }
         Ok(())
     }
@@ -698,9 +699,10 @@ pub(super) async fn route(
             }
             Some(
                 Palette::new(
-                    &state.tabs.titles(),
+                    &state.tabs.titles(state.language),
                     state.tabs.active,
                     !state.tabs.closed.is_empty(),
+                    state.language,
                 )
                 .with_hosts(state.tabs.entries.iter().map(|tab| tab.url.host_str())),
             )
@@ -715,7 +717,7 @@ pub(super) async fn route(
             pressed: true,
             ..
         } if state.rows < state.screen_rows && *row == state.rows => tab_ui::hit(
-            &state.tabs.titles(),
+            &state.tabs.titles(state.language),
             state.tabs.active,
             state.columns,
             *column,
@@ -808,11 +810,16 @@ pub(super) async fn route(
             }
         }
         Command::Unload => {
-            if tab_ui::can_show_warning(state.columns, rows) {
+            if tab_ui::can_show_warning(state.columns, rows, state.language) {
                 state.controls.notice = Some(state.tabs.unload_inactive(&mut engine.cdp).await?);
             } else {
                 state.controls.notice = Some("Enlarge the terminal to unload tabs");
             }
+            Action::Render
+        }
+        Command::Language => {
+            state.language.toggle();
+            state.controls.notice = None;
             Action::Render
         }
         Command::Quit => Action::Quit,

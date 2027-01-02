@@ -83,6 +83,7 @@ impl Session {
             command.arg(format!("data:text/html;charset=utf-8,{encoded}"));
         }
         command.env("TERM", "xterm-256color");
+        command.env("TERMGLIDE_UI_LANGUAGE", "en");
         command.env("COLORTERM", "truecolor");
         command.env(
             "TERMGLIDE_CONFIG_HOME",
@@ -309,6 +310,21 @@ fn an_unfinished_image_does_not_delay_the_first_text_paint() -> Result<(), Box<d
     session.until(b"Readable")?;
     image.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
     session.until(b"Finished")?;
+    session.finish()?;
+    Ok(())
+}
+
+#[test]
+fn the_korean_start_menu_switches_language_without_starting_chrome() -> Result<(), Box<dyn Error>> {
+    let missing = std::env::temp_dir().join("termglide-missing-test-browser");
+    let mut session = Session::open("hybrid", &missing, "", &["--ui-language", "ko"])?;
+    session.until("주소 (Esc)>".as_bytes())?;
+    session.input.write_all(b"\x0b")?;
+    session.until("탭과 명령 검색".as_bytes())?;
+    session.input.write_all(b"english\r")?;
+    session.until(b"URL (Esc)>")?;
+    session.input.write_all("\x0b한국어\r".as_bytes())?;
+    session.until("주소 (Esc)>".as_bytes())?;
     session.finish()?;
     Ok(())
 }

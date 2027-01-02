@@ -323,7 +323,32 @@ impl Reader {
         Ok(())
     }
 
-    pub(crate) fn status(&self) -> String {
+    pub(crate) fn status(&self, language: crate::UiLanguage) -> String {
+        if language == crate::UiLanguage::Ko {
+            if let Some(index) = self.outline {
+                return format!(
+                    "목차 {}/{}  Enter 이동  Esc 뒤로  방향키  PgUp/PgDn  Ctrl-C 종료",
+                    index + 1,
+                    self.headings.len()
+                );
+            }
+            if let Some(prompt) = &self.prompt {
+                return format!(
+                    "찾기 /{}  Enter 이동  Esc 취소  Ctrl-C 종료",
+                    sanitize(prompt.text())
+                );
+            }
+            if let Some(search) = &self.search {
+                if search.matches.is_empty() {
+                    return "검색 결과 없음  / 찾기  r/Esc 뒤로  Ctrl-C 종료".into();
+                }
+                return format!(
+                    "검색 {}/{}  n/N 다음/이전  / 찾기  r/Esc 뒤로  Ctrl-C 종료",
+                    search.current + 1,
+                    search.matches.len()
+                );
+            }
+        }
         if let Some(index) = self.outline {
             return format!(
                 "Outline {}/{}  Enter Jump  Esc Back  Arrows  PgUp/PgDn  Ctrl-C Quit",
@@ -348,11 +373,16 @@ impl Reader {
         let sections = if self.headings.is_empty() {
             ""
         } else {
-            "o Outline  "
+            language.pick("o Outline  ", "o 목차  ")
         };
         let total = self.lines.len();
         let end = (self.top + self.rows).min(total);
         let percent = if total == 0 { 100 } else { end * 100 / total };
+        if language == crate::UiLanguage::Ko {
+            return format!(
+                "읽기 {percent}%  {end}/{total}  / 찾기  {sections}r/Esc 뒤로  Ctrl-C 종료  Ctrl-R 갱신  j/k 스크롤"
+            );
+        }
         format!(
             "Read {percent}%  {end}/{total}  / Find  {sections}r/Esc Back  Ctrl-C Quit  Ctrl-R Refresh  j/k Scroll"
         )
@@ -454,18 +484,30 @@ mod tests {
         assert!(reader.handle_input(&key(KeyCode::Character('/'))));
         assert!(reader.handle_input(&InputEvent::Paste("한글 a".into())));
         assert!(reader.handle_input(&key(KeyCode::Enter)));
-        assert!(reader.status().starts_with("Match 1/2"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Match 1/2")
+        );
         let mut output = Vec::new();
         reader.draw(&mut output)?;
         assert!(String::from_utf8_lossy(&output).contains("\x1b[7m한글 A\x1b[0m"));
         assert!(reader.handle_input(&key(KeyCode::Character('N'))));
-        assert!(reader.status().starts_with("Match 2/2"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Match 2/2")
+        );
         reader.resize(4, 1);
         output.clear();
         reader.draw(&mut output)?;
         assert!(String::from_utf8_lossy(&output).contains("\x1b[7m한글\x1b[0m"));
         assert!(reader.handle_input(&key(KeyCode::Character('n'))));
-        assert!(reader.status().starts_with("Match 1/2"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Match 1/2")
+        );
         Ok(())
     }
 
@@ -513,7 +555,11 @@ mod tests {
             },
         ]);
         reader.handle_input(&key(KeyCode::Character('o')));
-        assert!(reader.status().starts_with("Outline 1/3"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Outline 1/3")
+        );
         reader.handle_input(&key(KeyCode::End));
         reader.resize(6, 2);
         let mut output = Vec::new();
@@ -569,10 +615,18 @@ mod tests {
         reader.handle_input(&key(KeyCode::Character('n')));
         reader.refresh("new\nneedle 0\nfirst\nneedle A\nneedle B\nlast", &[]);
         assert_eq!(&reader.text[reader.lines[reader.top].clone()], "needle B");
-        assert!(reader.status().starts_with("Match 3/3"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Match 3/3")
+        );
         reader.refresh("changed", &[]);
         assert_eq!(reader.top, 0);
-        assert!(reader.status().starts_with("No matches"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("No matches")
+        );
     }
 
     #[test]
@@ -602,14 +656,18 @@ mod tests {
         reader.handle_input(&key(KeyCode::Character('/')));
         assert!(reader.handle_input(&key(KeyCode::Character('r'))));
         assert!(reader.handle_input(&key(KeyCode::Character('n'))));
-        assert!(reader.status().starts_with("Find /rn"));
+        assert!(reader.status(crate::UiLanguage::En).starts_with("Find /rn"));
         assert!(reader.handle_input(&key(KeyCode::Escape)));
         assert_eq!(reader.top, 1);
         assert!(!reader.handle_input(&key(KeyCode::Escape)));
         reader.handle_input(&key(KeyCode::Character('/')));
         reader.handle_input(&key(KeyCode::Character('x')));
         reader.handle_input(&key(KeyCode::Enter));
-        assert!(reader.status().starts_with("No matches"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("No matches")
+        );
         assert_eq!(reader.top, 1);
     }
 
@@ -618,10 +676,10 @@ mod tests {
         let mut reader = Reader::new("safe", 12, 1);
         reader.handle_input(&key(KeyCode::Character('/')));
         reader.handle_input(&InputEvent::Paste("x".repeat(MAX_QUERY_BYTES + 1)));
-        assert!(reader.status().starts_with("Find / "));
+        assert!(reader.status(crate::UiLanguage::En).starts_with("Find / "));
         reader.handle_input(&InputEvent::Paste("x".repeat(MAX_QUERY_BYTES)));
         reader.handle_input(&key(KeyCode::Character('!')));
-        assert!(!reader.status().contains('!'));
+        assert!(!reader.status(crate::UiLanguage::En).contains('!'));
         let mut clear = key(KeyCode::Character('u'));
         if let InputEvent::Key { modifiers, .. } = &mut clear {
             *modifiers = Modifiers::CONTROL;
@@ -629,8 +687,16 @@ mod tests {
         reader.handle_input(&clear);
         reader.handle_input(&InputEvent::Paste("\x1b[2J".into()));
         reader.handle_input(&InputEvent::Paste("sa\u{202e}fe".into()));
-        assert!(reader.status().starts_with("Find /safe "));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Find /safe ")
+        );
         reader.handle_input(&key(KeyCode::Enter));
-        assert!(reader.status().starts_with("Match 1/1"));
+        assert!(
+            reader
+                .status(crate::UiLanguage::En)
+                .starts_with("Match 1/1")
+        );
     }
 }

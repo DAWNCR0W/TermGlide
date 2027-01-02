@@ -48,6 +48,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                     state.rows,
                     state.frame.capabilities.color,
                     true,
+                    state.language,
                 )?;
             }
             redraw = false;
@@ -104,7 +105,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         state.tabs.palette = if state.tabs.palette.is_some() {
                             None
                         } else {
-                            Some(Palette::startup())
+                            Some(Palette::startup(state.language))
                         };
                         redraw = true;
                         continue;
@@ -122,6 +123,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                             state.tabs.palette = None;
                             return demo(state, KeyCode::Enter);
                         }
+                        PaletteAction::Run(Command::Language) => state.language.toggle(),
                         PaletteAction::Run(Command::Address) => {
                             state.controls.address.get_or_insert_default();
                         }

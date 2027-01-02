@@ -35,6 +35,9 @@ struct Cli {
     /// Terminal graphics mode (hybrid uses quadrant cells for snapshots and pipes)
     #[arg(global = true, long, value_enum, default_value = "auto")]
     renderer: RendererChoice,
+    /// Language of terminal controls. The page and exported text are unchanged
+    #[arg(long, env = "TERMGLIDE_UI_LANGUAGE", value_enum, default_value = "en")]
+    ui_language: termglide::UiLanguage,
     /// Terminal color depth
     #[arg(global = true, long, value_enum, default_value = "auto")]
     color: ColorChoice,
@@ -530,6 +533,7 @@ async fn run_interactive(
             initial_tabs,
             freeze_background: cli.freeze_background,
             max_fps: cli.max_fps,
+            language: cli.ui_language,
         },
     ))
     .await?;

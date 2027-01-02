@@ -151,45 +151,55 @@ impl ExternalInteractiveState {
 
     pub(super) fn draw_controls(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
         let controls = &self.controls;
-        self.tabs.strip(out, self.columns, self.screen_rows)?;
-        if let Some(palette) = &self.tabs.palette {
-            let hint = if palette.confirming() {
-                " Esc Cancel   Ctrl-C Quit "
+        let language = self.language;
+        self.tabs
+            .strip(out, self.columns, self.screen_rows, language)?;
+        let text = if let Some(palette) = &self.tabs.palette {
+            if palette.confirming() {
+                language
+                    .pick(" Esc Cancel   Ctrl-C Quit ", " Esc 취소   Ctrl-C 종료 ")
+                    .to_owned()
             } else {
-                " Commands   Enter Run   Esc Back   Ctrl-C Quit "
-            };
-            return write!(
-                out,
-                "\x1b[{};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",
-                self.rows,
-                &hint[..hint.len().min(self.columns.into())]
-            );
-        }
-        if controls.address.is_some() && controls.notice == Some("Tab limit reached (16)") {
-            let hint = " Tab limit (16)   Ctrl-W Close   Esc Cancel ";
-            return write!(
-                out,
-                "\x1b[{};1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",
-                self.rows,
-                &hint[..hint.len().min(self.columns.into())]
-            );
-        }
-        if let Some(bar) = &controls.address {
-            return bar.draw(out, self.rows, self.columns);
-        }
-        if let Some(find) = &self.find {
-            return find.draw(out, self.rows, self.columns);
-        }
-        let text = if let Some(hints) = &self.hints {
-            hints.status(self.columns)
+                language
+                    .pick(
+                        " Commands   Enter Run   Esc Back   Ctrl-C Quit ",
+                        " 명령   Enter 실행   Esc 뒤로   Ctrl-C 종료 ",
+                    )
+                    .to_owned()
+            }
+        } else if controls.address.is_some() && controls.notice == Some("Tab limit reached (16)") {
+            language
+                .pick(
+                    " Tab limit (16)   Ctrl-W Close   Esc Cancel ",
+                    " 탭 한도 16개   Ctrl-W 닫기   Esc 취소 ",
+                )
+                .to_owned()
+        } else if let Some(bar) = &controls.address {
+            return bar.draw(out, self.rows, self.columns, language);
+        } else if let Some(find) = &self.find {
+            return find.draw(out, self.rows, self.columns, language);
+        } else if let Some(hints) = &self.hints {
+            hints.status(self.columns, language)
         } else if let Some(notice) = controls.notice {
-            format!(" {notice}   g URL   ? Help   Ctrl-C Quit ")
+            format!(
+                " {}   {}",
+                language.label(notice),
+                language.pick(
+                    "g URL   ? Help   Ctrl-C Quit ",
+                    "g 주소   ? 도움말   Ctrl-C 종료 "
+                )
+            )
         } else {
             match &controls.view {
-                View::Reader(reader) => reader.status(),
-                View::Links(links) => links.status(),
-                View::Help => " g URL or search   Esc Close   Ctrl-C Quit ".to_owned(),
-                View::Page => page_status(&self.target, self.columns),
+                View::Reader(reader) => reader.status(language),
+                View::Links(links) => links.status(language),
+                View::Help => language
+                    .pick(
+                        " g URL or search   Esc Close   Ctrl-C Quit ",
+                        " g 주소 또는 검색어   Esc 닫기   Ctrl-C 종료 ",
+                    )
+                    .to_owned(),
+                View::Page => page_status(&self.target, self.columns, language),
             }
         };
         let mut remaining = usize::from(self.columns);
@@ -210,24 +220,36 @@ impl ExternalInteractiveState {
     }
 }
 
-fn page_status(url: &Url, columns: u16) -> String {
-    let hint = match columns {
-        0..=24 => " g URL  r Read  ^C Quit",
-        25..=39 => " g URL  r Read  ? Help  ^C Quit ",
-        40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
-        75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
-        _ => {
-            " g URL  r Read  f Links  h Hints  ^F Find  [ ] History  ^K Menu  ? Help  Ctrl-C Quit "
+fn page_status(url: &Url, columns: u16, language: crate::UiLanguage) -> String {
+    let hint = if language == crate::UiLanguage::Ko {
+        match columns {
+            0..=24 => " g 주소  r 읽기  ^C 종료",
+            25..=39 => " g 주소  r 읽기  ? 도움말  ^C 종료 ",
+            40..=74 => " g 주소  r 읽기  f 링크  ?  ^C 종료 ",
+            75..=109 => " g 주소  r 읽기  f 링크  h 표식  ^K 명령  ? 도움말  Ctrl-C 종료 ",
+            _ => {
+                " g 주소  r 읽기  f 링크  h 표식  ^F 찾기  [ ] 기록  ^K 명령  ? 도움말  Ctrl-C 종료 "
+            }
+        }
+    } else {
+        match columns {
+            0..=24 => " g URL  r Read  ^C Quit",
+            25..=39 => " g URL  r Read  ? Help  ^C Quit ",
+            40..=74 => " g URL  r Read  f Links  ?  Ctrl-C Quit ",
+            75..=109 => " g URL  r Read  f Links  h Hints  ^K Menu  ? Help  Ctrl-C Quit ",
+            _ => {
+                " g URL  r Read  f Links  h Hints  ^F Find  [ ] History  ^K Menu  ? Help  Ctrl-C Quit "
+            }
         }
     };
     let origin = match url.scheme() {
         "http" | "https" => url.origin().ascii_serialization(),
-        "file" => "Local file".to_owned(),
-        "data" => "Data page".to_owned(),
+        "file" => language.label("Local file").to_owned(),
+        "data" => language.label("Data page").to_owned(),
         _ => "TermGlide".to_owned(),
     };
     // Preserve the complete origin or omit it. Never echo paths, credentials or search terms.
-    if origin.len() + 3 + hint.len() <= usize::from(columns) {
+    if origin.width() + 3 + hint.width() <= usize::from(columns) {
         format!(" {origin} |{hint}")
     } else {
         hint.to_owned()
@@ -671,7 +693,7 @@ mod tests {
             controls.resize(20, 3);
             controls.back();
             assert!(
-                matches!(&controls.view,View::Reader(reader) if reader.status().starts_with("Find /마지막"))
+                matches!(&controls.view,View::Reader(reader) if reader.status(crate::UiLanguage::En).starts_with("Find /마지막"))
             );
             assert!(controls.panels.is_empty());
         }
@@ -718,9 +740,9 @@ mod tests {
     #[test]
     fn footer_omits_queries_and_keeps_shortcuts_in_narrow_windows() -> Result<(), url::ParseError> {
         let url = Url::parse("https://example.org/path?hidden")?;
-        assert!(page_status(&url, 100).contains("https://example.org"));
-        assert!(!page_status(&url, 100).contains("hidden"));
-        assert!(page_status(&url, 40).contains("Ctrl-C Quit"));
+        assert!(page_status(&url, 100, crate::UiLanguage::En).contains("https://example.org"));
+        assert!(!page_status(&url, 100, crate::UiLanguage::En).contains("hidden"));
+        assert!(page_status(&url, 40, crate::UiLanguage::En).contains("Ctrl-C Quit"));
         Ok(())
     }
 }
