@@ -35,7 +35,8 @@ fn chrome_cli_e2e_dumps_dom_and_fails_closed_on_dom_quota() -> TestResult {
     let mut temp_root = TestTempRoot::new()?;
     let checks = run_dom_checks(&executable, temp_root.path())
         .and_then(|()| run_visible_text_checks(&executable, temp_root.path()))
-        .and_then(|()| run_ready_checks(&executable, temp_root.path()));
+        .and_then(|()| run_ready_checks(&executable, temp_root.path()))
+        .and_then(|()| run_png_checks(&executable, temp_root.path()));
     let cleanup = temp_root.verify_empty_and_remove();
 
     match (checks, cleanup) {
@@ -177,6 +178,58 @@ fn run_ready_checks(executable: &Path, temp_root: &Path) -> TestResult {
         require_failure_with_stderr(&output, "selector rejection", error)?;
         assert!(output.stdout.bytes.is_empty());
     }
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_png_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    use tg_core::{Cancellation, SystemClock};
+    use tg_terminal::{TerminalTransactionControl, decode_external_frame_png_bytes_controlled};
+    let target = "data:text/html,%3C!doctype%20html%3E%3Cstyle%3Ebody%7Bmargin%3A0%3Bheight%3A640px%3Bbackground%3A%23123456%7D%3C/style%3E%3Cbody%3E";
+    let path = temp_root.join("capture.png");
+    for (full, height) in [(false, 180), (true, 640)] {
+        let mut command = chrome_command(temp_root, executable);
+        command
+            .args(["snapshot", "--format", "png", "--output"])
+            .arg(&path);
+        if full {
+            command.arg("--full-page");
+        }
+        command.arg(target);
+        let result = run_bounded_child(command, "PNG capture")?;
+        require_success(&result, "PNG capture")?;
+        assert!(result.stdout.bytes.is_empty());
+        let bytes = fs::read(&path)?;
+        let cancel = Cancellation::new();
+        let clock = SystemClock::default();
+        let control = TerminalTransactionControl::new(&cancel, &clock, None);
+        let image =
+            decode_external_frame_png_bytes_controlled(&bytes, Default::default(), &control)?;
+        assert_eq!((image.width(), image.height()), (320, height));
+        let pixel = image.pixels().last().ok_or("empty PNG")?;
+        assert_eq!((pixel.red, pixel.green, pixel.blue), (18, 52, 86));
+    }
+    let previous = fs::read(&path)?;
+    let mut command = chrome_command(temp_root, executable);
+    command
+        .args([
+            "snapshot",
+            "--format",
+            "png",
+            "--data-limit",
+            "4",
+            "--output",
+        ])
+        .arg(&path)
+        .arg(target);
+    let result = run_bounded_child(command, "PNG quota")?;
+    require_failure_with_stderr(
+        &result,
+        "PNG quota",
+        "PNG snapshot exceeds the output limit",
+    )?;
+    assert_eq!(previous, fs::read(&path)?);
+    fs::remove_file(path)?;
     assert_temp_root_empty(temp_root)?;
     Ok(())
 }

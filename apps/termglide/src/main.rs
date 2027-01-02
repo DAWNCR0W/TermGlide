@@ -104,11 +104,14 @@ enum Command {
         /// URL or search phrase
         url_or_query: String,
     },
-    /// Save a rendered terminal view to a file
+    /// Save a terminal view or a browser PNG to a file
     Snapshot {
         /// Snapshot format
         #[arg(long, value_enum, default_value = "cells")]
         format: SnapshotFormat,
+        /// Include the full scrollable document (PNG only)
+        #[arg(long)]
+        full_page: bool,
         /// Destination file
         #[arg(long)]
         output: PathBuf,
@@ -192,6 +195,8 @@ enum SnapshotFormat {
     Cells,
     /// Terminal graphics with ANSI styling
     Ansi,
+    /// Original browser PNG (default viewport 1280x800)
+    Png,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -308,6 +313,8 @@ enum AppError {
     WaitNeedsOutput,
     #[error("--wait-timeout-ms requires --wait-for")]
     MissingSelector,
+    #[error("--full-page requires snapshot --format png")]
+    FullPageRequiresPng,
     #[error("serialized output exceeds the limit of {maximum} bytes")]
     OutputLimit { maximum: usize },
     #[error("at most 15 additional tabs are supported")]
@@ -325,6 +332,7 @@ impl AppError {
             | Self::DemoWithCommand
             | Self::WaitNeedsOutput
             | Self::MissingSelector
+            | Self::FullPageRequiresPng
             | Self::OutputLimit { .. }
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
@@ -338,6 +346,8 @@ impl AppError {
                 | external::ExternalError::InvalidRenderLimits
                 | external::ExternalError::InvalidSelector
                 | external::ExternalError::InvalidWaitTimeout
+                | external::ExternalError::SnapshotDimensions
+                | external::ExternalError::SnapshotQuota { .. }
                 | external::ExternalError::DomOutputLimit { .. }
                 | external::ExternalError::TextOutputLimit { .. },
             ) => 2,
@@ -413,6 +423,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if matches!(
+        cli.command,
+        Some(Command::Snapshot {
+            full_page: true,
+            format: SnapshotFormat::Cells | SnapshotFormat::Ansi,
+            ..
+        })
+    ) {
+        return Err(AppError::FullPageRequiresPng);
+    }
     if cli.wait_timeout_ms.is_some() && cli.wait_for.is_none() {
         return Err(AppError::MissingSelector);
     }
@@ -707,6 +727,21 @@ fn external_request(
 ) -> external::ExternalRenderRequest {
     let viewport = cli.viewport.map_or_else(
         || {
+            if matches!(
+                cli.command,
+                Some(Command::Snapshot {
+                    format: SnapshotFormat::Png,
+                    ..
+                })
+            ) {
+                return ExternalViewportPlan {
+                    viewport: ViewportArgument {
+                        width: 1280,
+                        height: 800,
+                    },
+                    device_scale: runtime.device_scale,
+                };
+            }
             if interactive && runtime.hybrid {
                 return ExternalViewportPlan {
                     viewport: ViewportArgument {
@@ -809,6 +844,13 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             format: SnapshotFormat::Ansi,
             ..
         }) => external::ExternalOutputKind::SnapshotAnsi,
+        Some(Command::Snapshot {
+            format: SnapshotFormat::Png,
+            full_page,
+            ..
+        }) => external::ExternalOutputKind::SnapshotPng {
+            full_page: *full_page,
+        },
         Some(Command::Dump {
             format: DumpFormat::Cells,
             ..
@@ -868,6 +910,12 @@ fn dispatch_external_output(
         Some(Command::Snapshot { format, output, .. }) => match format {
             SnapshotFormat::Cells => write_atomic(output, page.cell_text()?.as_bytes()),
             SnapshotFormat::Ansi => write_atomic(output, page.ansi()?),
+            SnapshotFormat::Png => write_atomic(
+                output,
+                page.png
+                    .as_deref()
+                    .ok_or(external::ExternalError::MissingPng)?,
+            ),
         },
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),

@@ -28,6 +28,7 @@ use url::Url;
 
 use crate::graphics::{self, GraphicsProtocol, PixelSize};
 mod document;
+mod snapshot;
 pub use crate::links::Link as ExternalLink;
 pub use document::{PageMetadata, SelectorWait};
 
@@ -88,6 +89,7 @@ pub struct ExternalRenderedPage {
     pub browser: ExternalBrowserMetadata,
     pub cells: Option<Surface>,
     pub ansi: Option<Vec<u8>>,
+    pub png: Option<Vec<u8>>,
     pub outer_html: Option<String>,
     pub text: Option<String>,
     pub page: Option<PageMetadata>,
@@ -101,6 +103,7 @@ pub enum ExternalOutputKind {
     Inspect,
     SnapshotCells,
     SnapshotAnsi,
+    SnapshotPng { full_page: bool },
     Graphics(GraphicsProtocol),
     DumpCells,
     DumpDom,
@@ -116,6 +119,7 @@ impl fmt::Display for ExternalOutputKind {
             Self::Inspect => "inspect metadata",
             Self::SnapshotCells => "cell snapshot",
             Self::SnapshotAnsi => "ANSI snapshot",
+            Self::SnapshotPng { .. } => "PNG snapshot",
             Self::Graphics(_) => "terminal graphics",
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
@@ -152,6 +156,12 @@ pub enum ExternalError {
     MissingCellSurface,
     #[error("external Chrome screenshot did not produce ANSI output")]
     MissingAnsiOutput,
+    #[error("browser did not return a PNG")]
+    MissingPng,
+    #[error("PNG snapshot exceeds the 16384-pixel side or 16777216-pixel area limit")]
+    SnapshotDimensions,
+    #[error("PNG snapshot exceeds the output limit of {maximum} bytes")]
+    SnapshotQuota { maximum: usize },
     #[error("external Chrome frame generation counter was exhausted")]
     FrameGenerationExhausted,
     #[error("external Chrome DOM dump did not produce outer HTML")]
@@ -229,6 +239,13 @@ pub async fn render_when_ready(
 ) -> Result<ExternalRenderedPage, ExternalError> {
     if let Some(wait) = wait {
         wait.validate()?;
+    }
+    if matches!(output, ExternalOutputKind::SnapshotPng { .. }) {
+        snapshot::check_dimensions(
+            f64::from(request.viewport.width),
+            f64::from(request.viewport.height),
+            request.viewport.device_scale,
+        )?;
     }
     let options = launch_options_for(&request)?;
     let process = launch_process(options).await?;
@@ -414,6 +431,7 @@ async fn render_connected_session(
         browser,
         cells: None,
         ansi: None,
+        png: None,
         outer_html: None,
         text: None,
         page: None,
@@ -421,6 +439,9 @@ async fn render_connected_session(
         accessibility: None,
     };
     match output {
+        ExternalOutputKind::SnapshotPng { full_page } => {
+            rendered.png = Some(snapshot::capture(&mut page, request, full_page).await?);
+        }
         ExternalOutputKind::Inspect => {
             rendered.page = Some(document::inspect(&mut page).await?);
         }
