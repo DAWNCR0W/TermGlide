@@ -1,0 +1,65 @@
+name: Package and verify TermGlide
+description: Exercise the distribution archives on their native runners before attaching them.
+runs:
+  using: composite
+  steps:
+    - name: Verify the Unix archive, checksum and executable
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$(uname -m)" in
+          macOS-arm64) dist=macos-aarch64; hash=(shasum -a 256) ;;
+          Linux-x86_64) dist=linux-x86_64; hash=(sha256sum) ;;
+          *) echo "Unexpected architecture for $RUNNER_OS" >&2; exit 1 ;;
+        esac
+        archive="termglide-$dist.tar.gz"
+        COPYFILE_DISABLE=1 tar -czf "$archive" -C target/release termglide
+        "${hash[@]}" "$archive" > "SHA256SUMS-$dist"
+        "${hash[@]}" -c "SHA256SUMS-$dist"
+        contents="$(tar -tzf "$archive")"
+        if [[ "$contents" != termglide ]]; then
+          echo "Unexpected archive contents" >&2
+          exit 1
+        fi
+        mkdir target/packaged
+        tar -xzf "$archive" -C target/packaged
+        test -x target/packaged/termglide
+        cmp target/release/termglide target/packaged/termglide
+    - name: Verify the Windows archive, checksum and executable
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:RUNNER_ARCH -ne 'X64') { throw 'Expected an x86-64 runner' }
+        $archive = 'termglide-windows-x86_64.zip'
+        $checksum = 'SHA256SUMS-windows-x86_64'
+        $source = 'target/release/termglide.exe'
+        Compress-Archive -Path $source -DestinationPath $archive
+        $digest = (Get-FileHash -Algorithm SHA256 $archive).Hash
+        "$digest  $archive" | Set-Content -Encoding ascii $checksum
+        $expected = (Get-FileHash -Algorithm SHA256 $archive).Hash + '  ' + $archive
+        if ((Get-Content -Raw $checksum).TrimEnd() -cne $expected) { throw 'Checksum mismatch' }
+        $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $archive).Path)
+        try {
+          if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'termglide.exe') {
+            throw 'Unexpected ZIP contents'
+          }
+        } finally { $zip.Dispose() }
+        Expand-Archive -Path $archive -DestinationPath target/packaged
+        $binary = Get-FileHash -Algorithm SHA256 target/packaged/termglide.exe
+        if ($binary.Hash -ne (Get-FileHash -Algorithm SHA256 $source).Hash) {
+          throw 'Unpacked executable differs from the release build'
+        }
+    - name: Run the unpacked executable
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "termglide") | .version')"
+        actual="$(./target/packaged/termglide --version)"
+        echo "$actual"
+        if [[ "$actual" != "termglide $version" ]]; then
+          echo "Expected termglide $version in the package" >&2
+          exit 1
+        fi
+        ./target/packaged/termglide --help > /dev/null

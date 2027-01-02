@@ -55,6 +55,19 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Build release binary
         run: cargo build --locked --release -p termglide
+      - name: Test distribution packaging
+        uses: ./.github/actions/package
+      - name: Read the offline demo from the unpacked application
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          text="$(./target/packaged/termglide --ui-language ko --reader --demo)"
+          if [[ "$text" != *"Morning light"* || "$text" != *"그림과 한글"* ]]; then
+            echo 'Missing English or Korean demo text' >&2
+            exit 1
+          fi
 
   chrome-integration:
     name: Chrome integration (Ubuntu)
