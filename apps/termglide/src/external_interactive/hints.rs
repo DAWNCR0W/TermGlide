@@ -266,7 +266,7 @@ impl Hints {
 impl State {
     pub(super) async fn open_hints(&mut self, engine: &mut Engine) -> Result<Action, Error> {
         self.controls.address = None;
-        self.controls.view = View::Page;
+        self.controls.show(View::Page);
         self.controls.notice = None;
         engine.stop_feed().await?;
         let mut page = engine.cdp.session(engine.target_session_id.clone())?;

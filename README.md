@@ -196,8 +196,11 @@ content, including menus. The reader keeps a snapshot
 of up to 128 KiB. Use `j` and `k` to scroll a line, or `o` and `Enter` to jump to a
 heading. Press `Ctrl-R` to capture the latest text and keep your place when possible. The link
 picker examines the first 2,000 document links and lists up to 200 visible HTTP(S) destinations.
-Opening a link navigates the current tab to its URL. For buttons and script-driven controls,
-use click hints or the mouse.
+Type words from the label, site or path in any order. The filter ignores the query and
+fragment. Use the mouse wheel or arrow keys to move, then click a row or press `Enter`.
+`Alt-Enter` opens it in a new tab. Closing the link picker or help with `Esc` returns
+you to the previous panel, including your reading position and search.
+For buttons and script-driven controls, use click hints or the mouse.
 Use `--renderer halfblock` or `--renderer cells` if your font lacks the block glyphs.
 
 ## Automation

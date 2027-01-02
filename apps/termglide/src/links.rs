@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 
 use tg_network::{CdpError, CdpTargetSession};
-use tg_terminal::{InputEvent, KeyCode, KeyEventKind};
+use tg_terminal::{InputEvent, KeyCode, KeyEventKind, MouseButton};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use url::Url;
@@ -75,6 +75,7 @@ pub(crate) struct Links {
     visible: Vec<usize>,
     selected: usize,
     filter: AddressBar,
+    pressed: Option<usize>,
 }
 
 impl Links {
@@ -106,7 +107,17 @@ impl Links {
             all,
             selected: 0,
             filter: AddressBar::default(),
+            pressed: None,
         }
+    }
+
+    pub(crate) fn reset_pointer(&mut self) {
+        self.pressed = None;
+    }
+
+    fn first(&self, rows: u16) -> usize {
+        let page = usize::from(rows.saturating_sub(1)).max(1);
+        self.selected / page * page
     }
 
     pub(crate) fn status(&self) -> String {
@@ -123,6 +134,37 @@ impl Links {
 
     pub(crate) fn handle_input(&mut self, input: &InputEvent, rows: u16) -> LinkAction {
         let page = usize::from(rows.saturating_sub(1)).max(1);
+        let pressed = self.pressed.take();
+        if let InputEvent::Mouse {
+            button,
+            row,
+            pressed: down,
+            ..
+        } = input
+        {
+            let header = u16::from(rows > 1);
+            let last = self.visible.len().saturating_sub(1);
+            match button {
+                MouseButton::WheelUp => self.selected = self.selected.saturating_sub(3),
+                MouseButton::WheelDown => self.selected = (self.selected + 3).min(last),
+                MouseButton::Left if *row >= header && *row < rows => {
+                    let position = self.first(rows) + usize::from(*row - header);
+                    let Some(&index) = self.visible.get(position) else {
+                        return LinkAction::Ignore;
+                    };
+                    if *down {
+                        self.selected = position;
+                        self.pressed = Some(index);
+                    } else if pressed == Some(index) {
+                        return LinkAction::Open(self.all[index].url.clone());
+                    } else {
+                        return LinkAction::Ignore;
+                    }
+                }
+                _ => return LinkAction::Ignore,
+            }
+            return LinkAction::Redraw;
+        }
         if let InputEvent::Key { code, kind, .. } = input
             && *kind != KeyEventKind::Release
         {
@@ -142,7 +184,7 @@ impl Links {
     }
 
     fn edit_filter(&mut self, input: &InputEvent) -> LinkAction {
-        match self.filter.edit(input) {
+        match self.filter.edit_limited(input, 256) {
             Edit::Submit => self
                 .visible
                 .get(self.selected)
@@ -155,7 +197,11 @@ impl Links {
                 let query = clean(self.filter.text()).to_lowercase();
                 self.visible.clear();
                 for (index, link) in self.all.iter().enumerate() {
-                    if link.origin.contains(&query) || link.label.to_lowercase().contains(&query) {
+                    let label = link.label.to_lowercase();
+                    let path = link.url.path().to_ascii_lowercase();
+                    if query.split_whitespace().all(|word| {
+                        link.origin.contains(word) || label.contains(word) || path.contains(word)
+                    }) {
                         self.visible.push(index);
                     }
                 }
@@ -168,15 +214,13 @@ impl Links {
     pub(crate) fn draw(&self, out: &mut Vec<u8>, columns: u16, rows: u16) -> io::Result<()> {
         let width = usize::from(columns);
         let header = usize::from(rows > 1);
-        let page = usize::from(rows) - header;
-        let first = self.selected / page.max(1) * page;
+        let first = self.first(rows);
         for row in 0..usize::from(rows) {
-            write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
             if row < header {
-                let filter = format!("Filter: {}", clean(self.filter.text()));
-                write!(out, "{}", fit(&filter, width))?;
+                self.filter.draw_prompt(out, 1, columns, "Filter> ")?;
                 continue;
             }
+            write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1)?;
             let position = first + row - header;
             let Some(&index) = self.visible.get(position) else {
                 if position == 0 {
@@ -319,6 +363,52 @@ mod tests {
             links.handle_input(&key(KeyCode::Escape), 2),
             LinkAction::Close
         ));
+    }
+
+    #[test]
+    fn mouse_actions_use_the_visible_page_and_cancel_on_drag_or_resize() {
+        let mut links = Links::new(
+            (0..12)
+                .filter_map(|id| {
+                    Link::parse(
+                        &format!("https://docs.test/guide/{id}?token=private"),
+                        "설치 안내",
+                    )
+                })
+                .collect(),
+        );
+        let mouse = |button, row, pressed| InputEvent::Mouse {
+            button,
+            row,
+            column: 5,
+            pressed,
+            modifiers: tg_terminal::Modifiers::empty(),
+        };
+        let click = |row, pressed| mouse(MouseButton::Left, row, pressed);
+        links.handle_input(&InputEvent::Paste("설치 guide".into()), 4);
+        assert_eq!(links.visible.len(), 12);
+        links.handle_input(&mouse(MouseButton::WheelDown, 2, true), 4);
+        assert_eq!(links.selected, 3);
+        assert!(matches!(
+            links.handle_input(&click(2, true), 4),
+            LinkAction::Redraw
+        ));
+        assert!(matches!(
+            links.handle_input(&click(1, false), 4),
+            LinkAction::Ignore
+        ));
+        links.handle_input(&click(2, true), 4);
+        links.reset_pointer();
+        assert!(matches!(
+            links.handle_input(&click(2, false), 4),
+            LinkAction::Ignore
+        ));
+        links.handle_input(&click(2, true), 4);
+        assert!(
+            matches!(links.handle_input(&click(2,false),4),LinkAction::Open(url) if url.path()=="/guide/4")
+        );
+        links.handle_input(&InputEvent::Paste(" private".into()), 4);
+        assert!(links.visible.is_empty());
     }
 
     #[test]

@@ -775,9 +775,7 @@ impl ExternalInteractiveState {
         let _resized = self
             .frame
             .resize_controlled(columns, page_rows(rows), control)?;
-        if let View::Reader(reader) = &mut self.controls.view {
-            reader.resize(columns, rows.saturating_sub(1));
-        }
+        self.controls.resize(columns, rows.saturating_sub(1));
         self.invalidate_image();
         self.viewport = viewport;
         self.launch_options.viewport = Some(viewport);

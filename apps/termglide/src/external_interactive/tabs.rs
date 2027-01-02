@@ -741,7 +741,7 @@ pub(super) async fn route(
         }
         Command::Help => {
             state.controls.address = None;
-            state.controls.view = View::Help;
+            state.controls.show(View::Help);
             Action::Render
         }
         Command::Reader => {
@@ -750,7 +750,7 @@ pub(super) async fn route(
             Action::Render
         }
         Command::Find => {
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             state.start_find()
         }
         Command::Hints => state.open_hints(engine).await?,
@@ -771,13 +771,13 @@ pub(super) async fn route(
             controls::history(engine, state, if command == Command::Back { -1 } else { 1 }).await?
         }
         Command::Reload => {
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             state.controls.address = None;
             controls::reload(engine).await?
         }
         Command::ZoomIn | Command::ZoomOut => {
             state.controls.address = None;
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             apply_zoom(
                 running,
                 state,

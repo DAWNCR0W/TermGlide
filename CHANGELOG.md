@@ -30,6 +30,10 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Restore the previous reader or filtered link list when closing a panel. Support
+  mouse selection and multi-word filtering by label, origin and path.
+- Keep labels that fit inside menus readable in hybrid mode. Decode non-interlaced
+  screenshots directly into the output surface a row at a time.
 - Stop Chrome and clean up temporary profiles when a scripted command is interrupted.
   Keep terminal control sequences in HTML out of interactive output.
 - Show readable page content while slow resources are loading. Respond to `Ctrl-C`
