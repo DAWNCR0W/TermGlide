@@ -440,7 +440,7 @@ async fn render_connected_session(
 pub(crate) struct VisibleText {
     pub text: String,
     pub article_start: Option<String>,
-    pub headings: Vec<(u8, String)>,
+    pub headings: Vec<crate::reader::HeadingSpan>,
 }
 
 /// Read rendered text without sending an unbounded string over CDP. The reader
@@ -453,6 +453,7 @@ pub(crate) async fn visible_text(
     // UTF-16 code units never outnumber UTF-8 bytes. Limit the transfer first,
     // then enforce the actual byte budget on the decoded, terminal-safe text.
     let limit = max_bytes.min(CdpLimits::default().max_message_bytes);
+    let outline = include_str!("reader/headings.js");
     let expression = format!(
         r#"(() => {{
             const text = document.body?.innerText ?? '';
@@ -469,15 +470,7 @@ pub(crate) async fn visible_text(
                     const body = articles[0].innerText.trim();
                     if (body.length >= 160) article = body.slice(0, 96).toWellFormed();
                 }}
-                const nodes = document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role="heading"]');
-                for (let i = 0; i < nodes.length && i < 400 && headings.length < 200; i++) {{
-                    const node = nodes[i];
-                    if (!node.checkVisibility({{checkOpacity: true, checkVisibilityCSS: true}})) continue;
-                    const label = node.innerText?.trim();
-                    if (!label || label.length > 256) continue;
-                    const level = Number(node.getAttribute('aria-level') || node.localName[1]);
-                    headings.push([level >= 1 && level <= 6 ? Math.floor(level) : 2, label.toWellFormed()]);
-                }}
+                headings.push(...{outline}(text.slice(0,end)));
             }}
             return {{text: text.slice(0, end).toWellFormed(), truncated: end < text.length, article, headings}};
         }})()"#
@@ -504,8 +497,15 @@ pub(crate) async fn visible_text(
         .take(200)
         .filter_map(|entry| {
             let level = entry[0].as_u64().filter(|n| (1..=6).contains(n))?;
-            let label = entry[1].as_str().filter(|s| s.len() <= 1024)?;
-            Some((level as u8, label.to_owned()))
+            let start = usize::try_from(entry[1].as_u64()?).ok()?;
+            let end = usize::try_from(entry[2].as_u64()?).ok()?;
+            (start < end && end <= limit && end - start <= 256).then_some(
+                crate::reader::HeadingSpan {
+                    level: level as u8,
+                    start,
+                    end,
+                },
+            )
         })
         .collect();
     Ok(VisibleText {

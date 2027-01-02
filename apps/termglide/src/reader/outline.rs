@@ -1,6 +1,5 @@
 //! Build an outline only from headings that occur in the bounded snapshot.
 //! Retain byte ranges, not layout coordinates, so reflow cannot invalidate one.
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::ops::Range;
 
@@ -8,7 +7,7 @@ use tg_terminal::{InputEvent, KeyCode, KeyEventKind, Modifiers, MouseButton};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::{Reader, sanitize};
+use super::{HeadingSpan, Reader};
 
 pub(super) struct Heading {
     pub(super) range: Range<usize>,
@@ -16,42 +15,38 @@ pub(super) struct Heading {
 }
 
 impl Reader {
-    pub(crate) fn set_headings(&mut self, labels: &[(u8, String)]) {
+    pub(crate) fn set_headings(&mut self, spans: &[HeadingSpan]) {
         self.headings.clear();
         self.outline = None;
-        if labels.is_empty() {
-            return;
-        }
-        // Match whole lines in document order. Missing or clipped headings
-        // must not hide subsequent sections or create phantom destinations.
-        let mut candidates = HashMap::new();
-        for (_, label) in labels {
-            let name = sanitize(label);
-            if !name.is_empty() {
-                candidates.insert(name, Vec::new());
-            }
-        }
+        let mut chars = self
+            .text
+            .char_indices()
+            .filter(|(_, ch)| !ch.is_whitespace());
         let mut offset = 0;
-        for line in self.text.split('\n') {
-            if let Some(list) = candidates.get_mut(line) {
-                list.push(offset);
+        for span in spans {
+            if span.start < offset || span.start >= span.end {
+                continue;
             }
-            offset += line.len() + 1;
-        }
-        let mut next = 0;
-        for (level, label) in labels {
-            let name = sanitize(label);
-            let Some(list) = candidates.get(&name) else {
-                continue;
-            };
-            let Some(&start) = list.get(list.partition_point(|&start| start < next)) else {
-                continue;
-            };
-            next = start + name.len();
-            self.headings.push(Heading {
-                range: start..next,
-                level: (*level).clamp(1, 6),
-            });
+            let mut start = None;
+            let mut end = 0;
+            while offset < span.end {
+                let Some((index, ch)) = chars.next() else {
+                    return;
+                };
+                if offset == span.start {
+                    start = Some(index);
+                }
+                offset += ch.len_utf16();
+                end = index + ch.len_utf8();
+            }
+            if offset == span.end
+                && let Some(start) = start
+            {
+                self.headings.push(Heading {
+                    range: start..end,
+                    level: span.level.clamp(1, 6),
+                });
+            }
         }
     }
 
@@ -173,7 +168,10 @@ impl Reader {
             };
             let indent = (self.margin + 2 * usize::from(heading.level - 1)).min(self.columns / 3);
             let mut remaining = self.columns - indent;
-            let title = &self.text[heading.range.clone()];
+            let title = self.text[heading.range.clone()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut end = 0;
             for cluster in title.graphemes(true) {
                 if cluster.width() > remaining {

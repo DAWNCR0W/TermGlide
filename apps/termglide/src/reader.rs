@@ -20,6 +20,13 @@ mod search;
 use outline::Heading;
 use search::Search;
 
+/// UTF-16 positions in the rendered document, excluding whitespace.
+pub(crate) struct HeadingSpan {
+    pub level: u8,
+    pub start: usize,
+    pub end: usize,
+}
+
 pub(crate) struct Reader {
     text: String,
     lines: Vec<Range<usize>>,
@@ -80,7 +87,7 @@ impl Reader {
 
     /// Refresh from the already loaded document. Anchor the viewport to a
     /// visible line so a cookie banner or a new paragraph won't lose our place.
-    pub(crate) fn refresh(&mut self, text: &str, headings: &[(u8, String)]) {
+    pub(crate) fn refresh(&mut self, text: &str, headings: &[HeadingSpan]) {
         let fresh = sanitize(text);
         let old = self.lines[self.top].start;
         let start = self
@@ -90,10 +97,18 @@ impl Reader {
             .take(self.rows.max(1))
             .find(|range| !range.is_empty())
             .and_then(|range| {
-                fresh
-                    .match_indices(&self.text[range.clone()])
-                    .min_by_key(|(offset, _)| offset.abs_diff(range.start))
-                    .map(|(offset, _)| offset.saturating_sub(range.start - old))
+                let label = &self.text[range.clone()];
+                let middle = fresh.ceil_char_boundary(range.start.min(fresh.len()));
+                let end = fresh.floor_char_boundary(range.end.min(fresh.len()));
+                // Search from both sides to keep overlapping occurrences,
+                // including the original offset in a repeated run.
+                let before = fresh[..end].rfind(label);
+                let after = fresh[middle..].find(label).map(|i| i + middle);
+                before
+                    .into_iter()
+                    .chain(after)
+                    .min_by_key(|offset| offset.abs_diff(range.start))
+                    .map(|offset| offset.saturating_sub(range.start - old))
             })
             .unwrap_or(old.min(fresh.len()));
         self.text = fresh;
@@ -480,13 +495,29 @@ mod tests {
     }
 
     #[test]
-    fn outline_uses_visible_whole_lines_and_reflows_before_jumping() -> io::Result<()> {
+    fn outline_uses_rendered_offsets_and_reflows_before_jumping() -> io::Result<()> {
         let mut reader = Reader::new("Intro\nSee Part here\nPart\nbody\nPart\nlast", 25, 2);
         reader.set_headings(&[
-            (1, "Intro".into()),
-            (2, "Part".into()),
-            (3, "Missing".into()),
-            (2, "Part".into()),
+            HeadingSpan {
+                level: 1,
+                start: 0,
+                end: 5,
+            },
+            HeadingSpan {
+                level: 2,
+                start: 16,
+                end: 20,
+            },
+            HeadingSpan {
+                level: 2,
+                start: 24,
+                end: 28,
+            },
+            HeadingSpan {
+                level: 3,
+                start: 60,
+                end: 65,
+            },
         ]);
         reader.handle_input(&key(KeyCode::Character('o')));
         assert!(reader.status().starts_with("Outline 1/3"));
@@ -510,6 +541,32 @@ mod tests {
         reader.handle_input(&key(KeyCode::Escape));
         assert!(reader.outline.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn outline_skips_an_identical_navigation_label_and_keeps_multiline_headings() -> io::Result<()>
+    {
+        let mut reader = Reader::new("🚃 Title\nnav\nTitle\ncontinued\nlast", 26, 2);
+        reader.set_headings(&[HeadingSpan {
+            level: 1,
+            start: 10,
+            end: 24,
+        }]);
+        reader.handle_input(&key(KeyCode::Character('o')));
+        let mut output = Vec::new();
+        reader.draw(&mut output)?;
+        assert!(String::from_utf8_lossy(&output).contains("Title continued"));
+        reader.handle_input(&key(KeyCode::Enter));
+        assert_eq!(reader.top, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_keeps_the_same_offset_in_overlapping_runs() {
+        let mut reader = Reader::new("xaaaaaaa", 4, 1);
+        reader.handle_input(&key(KeyCode::Down));
+        reader.refresh("xaaaaaaa", &[]);
+        assert_eq!(reader.lines[reader.top], 4..8);
     }
 
     #[test]
