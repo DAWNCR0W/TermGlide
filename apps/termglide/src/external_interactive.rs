@@ -881,23 +881,53 @@ where
         }
     }
     let mut events = futures_util::stream::iter(first).chain(events);
-    let mut running = Some(open_running_engine(&mut state, &limits, cancellation).await?);
-    if start_reader
-        && state.shows_page()
-        && let Some(engine) = &mut running
-    {
-        state.open_reader(engine).await;
-    }
-    let operation = run_loop(
-        &mut running,
-        &mut state,
-        &mut events,
-        writer,
-        cancellation,
-        &limits,
+    let startup = {
+        let cols = state.columns;
+        let budget = state.frame.max_ansi_bytes;
+        let opening = open_running_engine(&mut state, &limits, cancellation);
+        tokio::pin!(opening);
+        tokio::select! {
+            result=&mut opening=>result,
+            _=tokio::time::sleep(Duration::from_millis(450)),if live_terminal=>{
+                let text = " Loading page...  Ctrl-C to stop ";
+                let loading=format!("\x1b[1;1H\x1b[0m\x1b[2K\x1b[7m{}\x1b[0m",&text[..text.len().min(cols.into())]);
+                publish(writer,loading.as_bytes(),budget)?;
+                opening.await
+            }
+        }
+    };
+    let mut running = match startup {
+        Ok(engine) => Some(engine),
+        Err(
+            ExternalInteractiveError::Cancelled
+            | ExternalInteractiveError::Engine(ExternalEngineError::Cancelled),
+        ) if cancellation.is_cancelled() => {
+            return Ok(report(ExternalInteractiveExitReason::Cancelled, 0, 0, 0));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut progress = Progress {
         live_terminal,
-    )
-    .await;
+        report: report(ExternalInteractiveExitReason::Cancelled, 0, 0, 0),
+    };
+    // The browser and the terminal guard remain owned outside the interruptible
+    // operation. A cancelled CDP wait follows the same explicit cleanup path.
+    let reason = tokio::select! {
+        biased;
+        _=cancellation.cancelled()=>Ok(ExternalInteractiveExitReason::Cancelled),
+        outcome=async {
+            if start_reader && state.shows_page()
+                && let Some(engine) = &mut running
+            {
+                state.open_reader(engine).await;
+            }
+            run_loop(&mut running,&mut state,&mut events,writer,cancellation,&limits,&mut progress).await
+        }=>outcome,
+    };
+    let operation = reason.map(|reason| ExternalInteractiveReport {
+        reason,
+        ..progress.report
+    });
     let graphics_cleanup = if let Some(native) = &mut state.native {
         let erase = native.reset();
         if erase.is_empty() {
@@ -948,20 +978,54 @@ pub async fn run_terminal_with_options(
     let operation = {
         let stdout = io::stdout();
         let mut writer = stdout.lock();
-        run_with_options(
+        let session_cancel = cancellation.child();
+        let quit = session_cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let events = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        // Poll the real input source while Chrome is busy, including while
+        // starting or navigating. Keep ordinary input ordered and bounded.
+        let pump = async move {
+            let mut terminal = external_crossterm_events();
+            while let Some(event) = terminal.next().await {
+                if matches!(event, Ok(InteractiveEvent::Quit)) {
+                    quit.cancel();
+                    return true;
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+            false
+        };
+        let session = run_with_options(
             request,
-            external_crossterm_events(),
+            events,
             &mut writer,
-            cancellation,
+            &session_cancel,
             limits,
             options,
             true,
-        )
-        .await
+        );
+        tokio::pin!(session);
+        tokio::select! {
+            result=&mut session=>result,
+            was_quit=pump=>{
+                let result = session.await;
+                result.map(|mut report| {
+                    if was_quit {report.reason=ExternalInteractiveExitReason::Quit;}
+                    report
+                })
+            }
+        }
     };
     signal_task.abort();
     let restore = guard.restore();
     preserve_terminal_restore(operation, restore)
+}
+
+struct Progress {
+    live_terminal: bool,
+    report: ExternalInteractiveReport,
 }
 
 async fn run_loop<S, W>(
@@ -971,16 +1035,15 @@ async fn run_loop<S, W>(
     writer: &mut W,
     cancellation: &Cancellation,
     limits: &ExternalInteractiveLimits,
-    live_terminal: bool,
-) -> Result<ExternalInteractiveReport, ExternalInteractiveError>
+    progress: &mut Progress,
+) -> Result<ExternalInteractiveExitReason, ExternalInteractiveError>
 where
     S: Stream<Item = Result<InteractiveEvent, InteractiveError>> + Unpin,
     W: Write + ?Sized,
 {
     let clock = SystemClock::default();
-    let mut frames_written = 0usize;
-    let mut events_processed = 0usize;
-    let mut relaunches = 0usize;
+    let live_terminal = progress.live_terminal;
+    let stats = &mut progress.report;
     let mut crash_poll = tokio::time::interval(limits.crash_poll_interval);
     crash_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut refresh = Refresh::new();
@@ -1016,7 +1079,7 @@ where
                 .await?;
                 if changed {
                     state.pacing.painted(streamed.then_some(started));
-                    increment(&mut frames_written)?;
+                    increment(&mut stats.frames_written)?;
                 }
                 refresh.painted(changed);
                 fallback_at = None;
@@ -1088,7 +1151,7 @@ where
                     }
                     Err(CdpError::Timeout)=>{}
                     Err(e)=>{
-                        if recover_if_browser_exited(running,state,limits,cancellation,&clock,&mut relaunches).await?{
+                        if recover_if_browser_exited(running,state,limits,cancellation,&clock,&mut stats.relaunches).await?{
                             action=Action::Render;
                         }else{return Err(e.into());}
                     }
@@ -1097,8 +1160,8 @@ where
             },
             event=events.next()=>{
                 let Some(event)=event else{break ExternalInteractiveExitReason::EndOfInput;};
-                if events_processed>=limits.max_events{return Err(ExternalInteractiveError::EventLimit);}
-                increment(&mut events_processed)?;
+                if stats.events_processed>=limits.max_events{return Err(ExternalInteractiveError::EventLimit);}
+                increment(&mut stats.events_processed)?;
                 Some(event?)
             }
         };
@@ -1108,7 +1171,7 @@ where
             limits,
             cancellation,
             &clock,
-            &mut relaunches,
+            &mut stats.relaunches,
         )
         .await?
         {
@@ -1183,7 +1246,7 @@ where
             }
         }
     };
-    Ok(report(reason, events_processed, frames_written, relaunches))
+    Ok(reason)
 }
 
 // A click, wheel event or a delayed script can paint after the CDP response.
@@ -1239,23 +1302,22 @@ async fn open_running_engine(
 ) -> Result<RunningExternalEngine, ExternalInteractiveError> {
     let process = launch_process(state.launch_options.clone(), cancellation.clone()).await?;
     let endpoint = process.endpoint().websocket_url();
-    let mut cdp = match CdpSession::connect(&endpoint, limits.cdp.clone()).await {
+    let connection = tokio::select! {
+        _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
+        result=CdpSession::connect(&endpoint,limits.cdp.clone())=>result.map_err(ExternalInteractiveError::Cdp),
+    };
+    let mut cdp = match connection {
         Ok(cdp) => cdp,
-        Err(error) => {
-            return Err(finish_startup_failure(
-                ExternalInteractiveError::Cdp(error),
-                None,
-                process,
-            )
-            .await);
-        }
+        Err(error) => return Err(finish_startup_failure(error, None, process).await),
     };
     cdp.set_auto_dismiss_dialogs(true);
-    let target_session_id = match configure_target(&mut cdp, state).await {
+    let configured = tokio::select! {
+        _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
+        result=configure_target(&mut cdp,state)=>result,
+    };
+    let target_session_id = match configured {
         Ok(session_id) => session_id,
-        Err(operation) => {
-            return Err(finish_startup_failure(operation, Some(cdp), process).await);
-        }
+        Err(operation) => return Err(finish_startup_failure(operation, Some(cdp), process).await),
     };
     Ok(RunningExternalEngine {
         process,

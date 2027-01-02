@@ -213,6 +213,53 @@ fn kitty_background(frame: &str) -> Result<Option<[u8; 3]>, Box<dyn Error>> {
 }
 
 #[test]
+fn ctrl_c_stops_a_navigation_while_the_server_is_still_waiting_to_respond()
+-> Result<(), Box<dyn Error>> {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    let browser = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let url = format!("http://{}/slow", listener.local_addr()?);
+    let mut session = Session::open("hybrid", &browser, "", &[&url])?;
+    let mut sockets = Vec::<TcpStream>::new();
+    // Require an actual HTTP request, not just a speculative connection.
+    loop {
+        if Instant::now() >= session.deadline {
+            return Err("browser did not request the slow fixture".into());
+        }
+        match listener.accept() {
+            Ok((socket, _)) if sockets.len() < 16 => {
+                socket.set_nonblocking(true)?;
+                sockets.push(socket);
+            }
+            Ok(_) => return Err("too many connections for one navigation".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+        if sockets.iter().any(|socket| {
+            let mut data = [0u8; 16];
+            socket
+                .peek(&mut data)
+                .is_ok_and(|n| data[..n].starts_with(b"GET /slow "))
+        }) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.until(b"Loading page")?;
+    session.deadline = Instant::now() + Duration::from_secs(5);
+    let tail = session.finish()?;
+    assert!(tail.contains("\x1b[?25h"));
+    drop(sockets);
+    Ok(())
+}
+
+#[test]
 fn help_and_command_search_can_run_before_the_browser_exists() -> Result<(), Box<dyn Error>> {
     let none = std::env::temp_dir().join("termglide-no-such-browser");
     let mut session = Session::open("hybrid", &none, "", &[])?;
