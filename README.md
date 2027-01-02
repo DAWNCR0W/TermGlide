@@ -240,7 +240,7 @@ termglide --renderer sixel snapshot --format ansi --output page.six https://exam
 
 Document output and PNGs use a 1280 × 800 viewport by default. Override it with
 `--viewport WIDTHxHEIGHT`. Cell and ANSI output still follow terminal geometry.
-`--full-page` is available for PNGs and captures the current scrollable document.
+Browser scrollbars are hidden in PNGs. `--full-page` captures the current scrollable document.
 It does not scroll to trigger lazy loading. The scaled image is limited to
 16,384 pixels on either side and 16,777,216 pixels in total. The CDP transport
 and `--data-limit` can impose a smaller bound.

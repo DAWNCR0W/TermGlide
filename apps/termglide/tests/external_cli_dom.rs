@@ -235,7 +235,9 @@ fn run_markdown_checks(executable: &Path, temp_root: &Path) -> TestResult {
 fn run_png_checks(executable: &Path, temp_root: &Path) -> TestResult {
     use tg_core::{Cancellation, SystemClock};
     use tg_terminal::{TerminalTransactionControl, decode_external_frame_png_bytes_controlled};
-    let target = "data:text/html,%3C!doctype%20html%3E%3Cstyle%3Ebody%7Bmargin%3A0%3Bheight%3A640px%3Bbackground%3A%23123456%7D%3C/style%3E%3Cbody%3E";
+    // A classic scrollbar would occupy the last 14 pixels and shrink the
+    // measured content width. Check both the requested width and edge pixel.
+    let target = "data:text/html,%3C!doctype%20html%3E%3Cstyle%3E::-webkit-scrollbar%7Bwidth:14px;background:%23fcfcfc%7Dbody%7Bmargin%3A0%3Bheight%3A640px%3Bbackground%3A%23123456%7D%3C/style%3E%3Cbody%3E";
     let path = temp_root.join("capture.png");
     for (full, height) in [(false, 180), (true, 640)] {
         let mut command = chrome_command(temp_root, executable);

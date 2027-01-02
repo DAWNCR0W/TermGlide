@@ -442,6 +442,16 @@ async fn render_connected_session(
             request.viewport.device_scale,
         )
         .await?;
+        if matches!(output, ExternalOutputKind::SnapshotPng { .. }) {
+            // Classic scrollbars take layout space and become part of the
+            // page image on Linux. Set this before navigation so responsive
+            // content and cssContentSize see the requested viewport width.
+            page.send(
+                "Emulation.setScrollbarsHidden",
+                serde_json::json!({"hidden":true}),
+            )
+            .await?;
+        }
         let navigation = page.navigate(&request.target).await?;
         if let Some(message) = navigation.error_text.filter(|message| !message.is_empty()) {
             return Err(ExternalError::NavigationFailed { message });
