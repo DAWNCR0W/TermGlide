@@ -660,7 +660,7 @@ impl ExternalInteractiveState {
             layout_density
         };
         let input = input_adapter(request.terminal_columns, rows, viewport)?;
-        let launch_options = launch_options(&request.policies, viewport)?;
+        let launch_options = launch_options(&request.policies)?;
         let frame = ExternalInteractiveFrameAdapter::new(
             request.capabilities,
             request.backend,
@@ -703,7 +703,6 @@ impl ExternalInteractiveState {
         {
             let (viewport, input) = state.prepare_resize(state.columns, rows)?;
             state.viewport = viewport;
-            state.launch_options.viewport = Some(viewport);
             state.input = input;
         }
         Ok(state)
@@ -782,7 +781,6 @@ impl ExternalInteractiveState {
         self.controls.resize(columns, rows.saturating_sub(1));
         self.invalidate_image();
         self.viewport = viewport;
-        self.launch_options.viewport = Some(viewport);
         self.columns = columns;
         self.rows = rows;
         self.input = input;
@@ -799,7 +797,6 @@ impl ExternalInteractiveState {
         self.frame.reset_controlled(control)?;
         self.invalidate_image();
         self.viewport = viewport;
-        self.launch_options.viewport = Some(viewport);
         self.input = input;
         self.layout_density = Some(density);
         Ok(())
@@ -1307,7 +1304,9 @@ async fn open_running_engine(
     cancellation: &Cancellation,
     progressive: bool,
 ) -> Result<RunningExternalEngine, ExternalInteractiveError> {
-    let process = launch_process(state.launch_options.clone(), cancellation.clone()).await?;
+    let mut options = state.launch_options.clone();
+    options.viewport = Some(crate::external::browser_window(state.viewport)?);
+    let process = launch_process(options, cancellation.clone()).await?;
     let endpoint = process.endpoint().websocket_url();
     let connection = tokio::select! {
         _=cancellation.cancelled()=>Err(ExternalInteractiveError::Cancelled),
@@ -1802,11 +1801,9 @@ async fn shutdown_process(
 
 fn launch_options(
     policies: &ExternalEnginePolicies,
-    viewport: ExternalEngineViewport,
 ) -> Result<ExternalEngineLaunchOptions, ExternalInteractiveError> {
     let mut options = ExternalEngineLaunchOptions::new(Url::parse(ABOUT_BLANK)?);
     options.executable_override = policies.executable_override.clone();
-    options.viewport = Some(viewport);
     options.user_agent = policies.user_agent.clone();
     options.javascript = if policies.disable_javascript {
         ExternalEngineJavaScriptPolicy::Disabled

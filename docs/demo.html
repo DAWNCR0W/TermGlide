@@ -27,6 +27,16 @@
     button { padding: 6px 12px }
     footer { margin-top: 10px; padding-top: 8px }
   }
+  @media (max-height: 275px), (max-width: 360px) {
+    header, .horizon { font-size: clamp(7px, 4.7vw, 14px); line-height: 1.2 }
+    header { padding: 2px 4% }
+    header strong, .horizon strong { font-size: inherit }
+    main { display: flex; flex-direction: column; margin: 3px 4% }
+    svg { order: -2; height: clamp(14px, 27vh, 72px); margin: 0 0 3px }
+    .horizon { order: -1; gap: 2px }
+    button { font-size: inherit; padding: 3px 5px }
+    footer { flex-wrap: wrap }
+  }
 </style>
 <header><strong>TermGlide</strong><a href="https://github.com/DAWNCR0W/TermGlide">View source ↗</a></header>
 <main>
