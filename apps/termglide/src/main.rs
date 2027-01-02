@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -64,6 +65,12 @@ struct Cli {
     /// Limit output size in bytes (e.g. 512KiB or 2MiB)
     #[arg(global = true, long)]
     data_limit: Option<ByteSize>,
+    /// Wait for a visible element after loading (noninteractive output)
+    #[arg(global = true, long, value_name = "CSS")]
+    wait_for: Option<String>,
+    /// Selector wait budget in milliseconds (default 10000)
+    #[arg(global=true,long,value_name="MS",value_parser=clap::value_parser!(u64).range(1..=120000))]
+    wait_timeout_ms: Option<u64>,
     /// Write diagnostic logs to a file
     #[arg(global = true, long)]
     trace: Option<PathBuf>,
@@ -93,16 +100,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Show the target URL and browser metadata as JSON
+    /// Show the target URL, loaded page and browser metadata as JSON
     Inspect {
         /// URL or search phrase
         url_or_query: String,
     },
-    /// Save a rendered terminal view to a file
+    /// Save a terminal view or a browser PNG to a file
     Snapshot {
         /// Snapshot format
         #[arg(long, value_enum, default_value = "cells")]
         format: SnapshotFormat,
+        /// Include the full scrollable document (PNG only)
+        #[arg(long)]
+        full_page: bool,
         /// Destination file
         #[arg(long)]
         output: PathBuf,
@@ -114,6 +124,9 @@ enum Command {
         /// Output format
         #[arg(long, value_enum, default_value = "dom")]
         format: DumpFormat,
+        /// Extract the first visible matching element (DOM, text, Markdown or links)
+        #[arg(long, value_name = "CSS")]
+        select: Option<String>,
         /// URL or search phrase
         url_or_query: String,
     },
@@ -186,6 +199,8 @@ enum SnapshotFormat {
     Cells,
     /// Terminal graphics with ANSI styling
     Ansi,
+    /// Original browser PNG (default viewport 1280x800)
+    Png,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -194,6 +209,10 @@ enum DumpFormat {
     Dom,
     /// Visible page text without markup
     Text,
+    /// Rendered headings, paragraphs, lists, links, code and tables
+    Markdown,
+    /// Visible HTTP(S) links as JSON in document order
+    Links,
     /// Plain text of the terminal cells
     Cells,
     /// Accessibility tree as JSON
@@ -268,6 +287,8 @@ impl FromStr for ByteSize {
 
 #[derive(Debug, Error)]
 enum AppError {
+    #[error("interrupted")]
+    Interrupted(tg_platform::ShutdownReason),
     #[error("configuration failed: {0}")]
     Config(#[from] ConfigError),
     #[error("platform initialization failed: {0}")]
@@ -296,6 +317,16 @@ enum AppError {
     FpsRequiresTerminal,
     #[error("--demo opens a page and cannot be combined with a subcommand")]
     DemoWithCommand,
+    #[error("--wait-for requires a noninteractive page output")]
+    WaitNeedsOutput,
+    #[error("--select supports DOM, text, Markdown and links")]
+    UnsupportedScope,
+    #[error("--wait-timeout-ms requires --wait-for or --select")]
+    MissingSelector,
+    #[error("--full-page requires snapshot --format png")]
+    FullPageRequiresPng,
+    #[error("serialized output exceeds the limit of {maximum} bytes")]
+    OutputLimit { maximum: usize },
     #[error("at most 15 additional tabs are supported")]
     TabLimit,
 }
@@ -303,12 +334,20 @@ enum AppError {
 impl AppError {
     fn exit_code(&self) -> u8 {
         match self {
+            Self::Interrupted(tg_platform::ShutdownReason::Interrupt) => 130,
+            Self::Interrupted(tg_platform::ShutdownReason::Terminate) => 143,
+            Self::Interrupted(tg_platform::ShutdownReason::Hangup) => 129,
             Self::Config(_)
             | Self::InvalidScale
             | Self::DataLimit
             | Self::FreezeRequiresTerminal
             | Self::FpsRequiresTerminal
             | Self::DemoWithCommand
+            | Self::WaitNeedsOutput
+            | Self::UnsupportedScope
+            | Self::MissingSelector
+            | Self::FullPageRequiresPng
+            | Self::OutputLimit { .. }
             | Self::TabsRequireTerminal
             | Self::TabLimit => 2,
             Self::Platform(_) => 40,
@@ -319,9 +358,17 @@ impl AppError {
                 | external::ExternalError::InvalidDeviceScale
                 | external::ExternalError::InvalidTerminalGeometry
                 | external::ExternalError::InvalidRenderLimits
+                | external::ExternalError::InvalidSelector
+                | external::ExternalError::InvalidWaitTimeout
+                | external::ExternalError::SnapshotDimensions
+                | external::ExternalError::SnapshotQuota { .. }
                 | external::ExternalError::DomOutputLimit { .. }
+                | external::ExternalError::MarkdownLimit { .. }
                 | external::ExternalError::TextOutputLimit { .. },
             ) => 2,
+            Self::External(external::ExternalError::SelectorTimeout { .. }) => {
+                ErrorKind::NavigationLimit.automation_exit_code()
+            }
             Self::External(_) => ErrorKind::Internal.automation_exit_code(),
             Self::ExternalInteractive(
                 external_interactive::ExternalInteractiveError::InvalidLimits
@@ -390,7 +437,42 @@ async fn main() -> ExitCode {
     }
 }
 
+fn selected_element(cli: &Cli) -> Option<&str> {
+    match &cli.command {
+        Some(Command::Dump { select, .. }) => select.as_deref(),
+        _ => None,
+    }
+}
+
 async fn run(cli: Cli) -> Result<(), AppError> {
+    if matches!(
+        cli.command,
+        Some(Command::Dump {
+            format: DumpFormat::Accessibility | DumpFormat::Cells,
+            select: Some(_),
+            ..
+        })
+    ) {
+        return Err(AppError::UnsupportedScope);
+    }
+    if matches!(
+        cli.command,
+        Some(Command::Snapshot {
+            full_page: true,
+            format: SnapshotFormat::Cells | SnapshotFormat::Ansi,
+            ..
+        })
+    ) {
+        return Err(AppError::FullPageRequiresPng);
+    }
+    if cli.wait_timeout_ms.is_some() && cli.wait_for.is_none() && selected_element(&cli).is_none() {
+        return Err(AppError::MissingSelector);
+    }
+    if cli.wait_for.is_some()
+        && (is_interactive_request(&cli) || matches!(cli.command, Some(Command::Doctor)))
+    {
+        return Err(AppError::WaitNeedsOutput);
+    }
     if cli.demo && cli.command.is_some() {
         return Err(AppError::DemoWithCommand);
     }
@@ -404,36 +486,65 @@ async fn run(cli: Cli) -> Result<(), AppError> {
         return Err(AppError::FpsRequiresTerminal);
     }
     let runtime = runtime_options(&cli)?;
-    if matches!(cli.command, Some(Command::Doctor)) {
-        return print_doctor(&cli, &runtime).await;
+    let cancellation = Cancellation::new();
+    if is_interactive_request(&cli) {
+        return run_interactive(&cli, &runtime, &cancellation).await;
     }
-    run_chrome(&cli, &runtime).await
+
+    // Give the signal race a single stable pointer rather than nesting the
+    // terminal event loop and all automation futures in the dispatcher.
+    let mut operation = Box::pin(run_scripted(&cli, &runtime, &cancellation));
+    tokio::select! {
+        biased;
+        signal=tg_platform::shutdown_signal()=>{
+            let Ok(reason)=signal else {return operation.await};
+            cancellation.cancel();
+            match operation.await {
+                Ok(())|Err(AppError::External(external::ExternalError::Cancelled |
+                    external::ExternalError::Engine(tg_browser::ExternalEngineError::Cancelled))) => Err(AppError::Interrupted(reason)),
+                Err(e)=>Err(e),
+            }
+        }
+        result=&mut operation=>result,
+    }
 }
 
-async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError> {
+async fn run_interactive(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
     let target = command_target(cli, &runtime.config)?;
-    if is_interactive_request(cli) {
-        let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
-        let request = external_request(cli, runtime, &target, runtime.graphics, true);
-        external_interactive::run_terminal_with_options(
-            request,
-            &Cancellation::new(),
-            external_interactive::ExternalInteractiveLimits::default(),
-            external_interactive::InteractiveOptions {
-                search_template: runtime.config.browser.default_search.clone(),
-                reader: cli.reader,
-                graphics: runtime.graphics,
-                hybrid: runtime.hybrid,
-                custom_viewport: cli.viewport.is_some(),
-                initial_tabs,
-                freeze_background: cli.freeze_background,
-                max_fps: cli.max_fps,
-            },
-        )
-        .await?;
-        return Ok(());
-    }
+    let initial_tabs = additional_tabs(&cli.tab, &runtime.config)?;
+    let request = external_request(cli, runtime, &target, runtime.graphics, true);
+    Box::pin(external_interactive::run_terminal_with_options(
+        request,
+        cancellation,
+        external_interactive::ExternalInteractiveLimits::default(),
+        external_interactive::InteractiveOptions {
+            search_template: runtime.config.browser.default_search.clone(),
+            reader: cli.reader,
+            graphics: runtime.graphics,
+            hybrid: runtime.hybrid,
+            custom_viewport: cli.viewport.is_some(),
+            initial_tabs,
+            freeze_background: cli.freeze_background,
+            max_fps: cli.max_fps,
+        },
+    ))
+    .await?;
+    Ok(())
+}
 
+async fn run_scripted(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
+    if matches!(cli.command, Some(Command::Doctor)) {
+        return print_doctor(cli, runtime, cancellation).await;
+    }
+    let target = command_target(cli, &runtime.config)?;
     let output = external_output_kind(cli);
     let graphics = match output {
         external::ExternalOutputKind::SnapshotAnsi | external::ExternalOutputKind::RenderOnce => {
@@ -442,12 +553,27 @@ async fn run_chrome(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError>
         _ => None,
     };
     let request = external_request(cli, runtime, &target, graphics, false);
-    let page = external::render_for_output(
+    let scope = selected_element(cli);
+    let wait = cli
+        .wait_for
+        .as_deref()
+        .or(scope)
+        .map(|selector| external::SelectorWait {
+            selector: selector.to_owned(),
+            scope: scope.map(str::to_owned),
+            timeout: std::time::Duration::from_millis(cli.wait_timeout_ms.unwrap_or(10_000)),
+        });
+    let page = Box::pin(external::render_when_ready(
         request,
         graphics.map_or(output, external::ExternalOutputKind::Graphics),
-    )
+        wait.as_ref(),
+        cancellation,
+    ))
     .await?;
-    dispatch_external_output(cli, &page)
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    dispatch_external_output(cli, &page, runtime.limits.max_bytes)
 }
 
 fn is_interactive_request(cli: &Cli) -> bool {
@@ -669,6 +795,28 @@ fn external_request(
 ) -> external::ExternalRenderRequest {
     let viewport = cli.viewport.map_or_else(
         || {
+            // Document extraction should see a normal desktop layout, not the
+            // much smaller cell sampling grid used by a one-shot terminal render.
+            if !interactive
+                && matches!(
+                    external_output_kind(cli),
+                    external::ExternalOutputKind::Inspect
+                        | external::ExternalOutputKind::SnapshotPng { .. }
+                        | external::ExternalOutputKind::DumpText
+                        | external::ExternalOutputKind::DumpLinks
+                        | external::ExternalOutputKind::DumpMarkdown
+                        | external::ExternalOutputKind::DumpDom
+                        | external::ExternalOutputKind::DumpAccessibility
+                )
+            {
+                return ExternalViewportPlan {
+                    viewport: ViewportArgument {
+                        width: 1280,
+                        height: 800,
+                    },
+                    device_scale: runtime.device_scale,
+                };
+            }
             if interactive && runtime.hybrid {
                 return ExternalViewportPlan {
                     viewport: ViewportArgument {
@@ -771,6 +919,13 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             format: SnapshotFormat::Ansi,
             ..
         }) => external::ExternalOutputKind::SnapshotAnsi,
+        Some(Command::Snapshot {
+            format: SnapshotFormat::Png,
+            full_page,
+            ..
+        }) => external::ExternalOutputKind::SnapshotPng {
+            full_page: *full_page,
+        },
         Some(Command::Dump {
             format: DumpFormat::Cells,
             ..
@@ -784,6 +939,14 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
             ..
         }) => external::ExternalOutputKind::DumpText,
         Some(Command::Dump {
+            format: DumpFormat::Markdown,
+            ..
+        }) => external::ExternalOutputKind::DumpMarkdown,
+        Some(Command::Dump {
+            format: DumpFormat::Links,
+            ..
+        }) => external::ExternalOutputKind::DumpLinks,
+        Some(Command::Dump {
             format: DumpFormat::Accessibility,
             ..
         }) => external::ExternalOutputKind::DumpAccessibility,
@@ -795,6 +958,7 @@ fn external_output_kind(cli: &Cli) -> external::ExternalOutputKind {
 fn dispatch_external_output(
     cli: &Cli,
     page: &external::ExternalRenderedPage,
+    maximum: usize,
 ) -> Result<(), AppError> {
     let write_text = || {
         let text = page
@@ -810,27 +974,46 @@ fn dispatch_external_output(
                 url: &'a str,
                 engine: &'static str,
                 browser: &'a external::ExternalBrowserMetadata,
+                page: &'a Option<external::PageMetadata>,
             }
-            write_json_stdout(&Inspection {
-                url: &page.target,
-                engine: "chrome",
-                browser: &page.browser,
-            })
+            write_json_stdout(
+                &Inspection {
+                    url: &page.target,
+                    engine: "chrome",
+                    browser: &page.browser,
+                    page: &page.page,
+                },
+                maximum,
+            )
         }
         Some(Command::Snapshot { format, output, .. }) => match format {
             SnapshotFormat::Cells => write_atomic(output, page.cell_text()?.as_bytes()),
             SnapshotFormat::Ansi => write_atomic(output, page.ansi()?),
+            SnapshotFormat::Png => write_atomic(
+                output,
+                page.png
+                    .as_deref()
+                    .ok_or(external::ExternalError::MissingPng)?,
+            ),
         },
         Some(Command::Dump { format, .. }) => match format {
             DumpFormat::Cells => write_stdout(page.cell_text()?.as_bytes()),
-            DumpFormat::Dom => write_stdout(page.outer_html()?.as_bytes()),
-            DumpFormat::Text => write_text(),
+            DumpFormat::Dom => {
+                let html = page.outer_html()?;
+                if io::stdout().is_terminal() {
+                    write_stdout(terminal_text(html, false).as_bytes())
+                } else {
+                    write_stdout(html.as_bytes())
+                }
+            }
+            DumpFormat::Text | DumpFormat::Markdown => write_text(),
+            DumpFormat::Links => write_json_stdout(&page.links, maximum),
             DumpFormat::Accessibility => {
                 let tree = page
                     .accessibility
                     .as_ref()
                     .ok_or(external::ExternalError::MissingAccessibilityTree)?;
-                write_json_stdout(tree)
+                write_json_stdout(tree, maximum)
             }
         },
         Some(Command::Doctor) => Ok(()),
@@ -841,15 +1024,48 @@ fn dispatch_external_output(
 
 fn write_stdout(bytes: &[u8]) -> Result<(), AppError> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(bytes)?;
-    stdout.flush()?;
-    Ok(())
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
-fn write_json_stdout<T: Serialize>(value: &T) -> Result<(), AppError> {
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
-    write_stdout(&bytes)
+fn write_json_stdout<T: Serialize>(value: &T, maximum: usize) -> Result<(), AppError> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    let safe = if io::stdout().is_terminal() {
+        terminal_text(&text, true)
+    } else {
+        Cow::Borrowed(text.as_str())
+    };
+    if safe.len() > maximum {
+        return Err(AppError::OutputLimit { maximum });
+    }
+    write_stdout(safe.as_bytes())
+}
+
+// HTML can contain literal terminal controls. JSON escapes C0 already but can
+// still contain C1 and directional controls. Retain exact values in JSON.
+fn terminal_text(text: &str, json: bool) -> Cow<'_, str> {
+    let control = |ch: char| {
+        (ch.is_control() && !matches!(ch, '\n' | '\t'))
+            || matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+    };
+    if !text.chars().any(control) {
+        return Cow::Borrowed(text);
+    }
+    let mut safe = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !control(ch) {
+            safe.push(ch);
+        } else if json {
+            safe.push_str(&format!("\\u{:04x}", u32::from(ch)));
+        } else {
+            safe.push(' ');
+        }
+    }
+    Cow::Owned(safe)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
@@ -874,7 +1090,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppError> {
+async fn print_doctor(
+    cli: &Cli,
+    runtime: &RuntimeOptions,
+    cancellation: &Cancellation,
+) -> Result<(), AppError> {
     #[derive(Serialize)]
     struct Doctor<'a> {
         version: &'a str,
@@ -895,12 +1115,18 @@ async fn print_doctor(cli: &Cli, runtime: &RuntimeOptions) -> Result<(), AppErro
             None if runtime.hybrid => "hybrid".to_owned(),
             None => format!("{:?}", runtime.backend).to_ascii_lowercase(),
         },
-        external_chrome: doctor_external_chrome(cli.browser_executable.clone()).await,
+        external_chrome: doctor_external_chrome(cli.browser_executable.clone(), cancellation).await,
     };
-    write_json_stdout(&report)
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    write_json_stdout(&report, runtime.limits.max_bytes)
 }
 
-async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> ExternalChromeDoctor {
+async fn doctor_external_chrome(
+    executable_override: Option<PathBuf>,
+    cancellation: &Cancellation,
+) -> ExternalChromeDoctor {
     let requested_executable = executable_override
         .as_ref()
         .map(|path| path.display().to_string())
@@ -909,7 +1135,7 @@ async fn doctor_external_chrome(executable_override: Option<PathBuf>) -> Externa
                 .filter(|p| !p.is_empty())
                 .map(|p| p.to_string_lossy().into_owned())
         });
-    let diagnostic = external::diagnose(executable_override).await;
+    let diagnostic = external::diagnose_controlled(executable_override, cancellation).await;
     external_chrome_doctor_report(requested_executable, diagnostic)
 }
 
@@ -1019,6 +1245,19 @@ mod tests {
         external_default_viewport, external_output_kind, should_enter_interactive,
         should_prefer_quadrant,
     };
+
+    #[test]
+    fn tty_documents_cannot_apply_terminal_controls_and_json_round_trips()
+    -> Result<(), Box<dyn Error>> {
+        let text = "한글\ttext\n\x1b[2J\u{9b}3m\u{202e}end";
+        let plain = super::terminal_text(text, false);
+        assert_eq!(plain, "한글\ttext\n [2J 3m end");
+        let encoded = serde_json::to_string(text)?;
+        let safe = super::terminal_text(&encoded, true);
+        assert!(!safe.contains(['\x1b', '\u{9b}', '\u{202e}']));
+        assert_eq!(serde_json::from_str::<String>(&safe)?, text);
+        Ok(())
+    }
 
     #[test]
     fn cli_contract_parses_global_and_automation_commands() -> Result<(), Box<dyn Error>> {
@@ -1240,5 +1479,15 @@ mod tests {
             cdp_timeout.exit_code(),
             ErrorKind::Internal.automation_exit_code()
         );
+    }
+
+    #[test]
+    fn command_dispatch_has_a_small_future() -> Result<(), Box<dyn Error>> {
+        // Avoid embedding the interactive browser loop inside the signal race
+        // for one-shot commands. Windows has a small default main-thread stack.
+        let cli = Cli::try_parse_from(["termglide", "doctor"])?;
+        let size = std::mem::size_of_val(&super::run(cli));
+        assert!(size < 32 * 1024, "command dispatch occupies {size} bytes");
+        Ok(())
     }
 }

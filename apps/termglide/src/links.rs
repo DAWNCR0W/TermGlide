@@ -15,8 +15,9 @@ const MAX_URL_BYTES: usize = 8192;
 const MAX_LABEL_BYTES: usize = 1024;
 
 // Bound both the number of layout checks and the size of the CDP reply.
-const ANCHORS: &str = r#"(() => {
-    const links = document.links;
+const ANCHORS: &str = r#"function (scope) {
+    const links = scope === document ? document.links :
+        scope.matches('a[href]') ? [scope] : scope.querySelectorAll('a[href]');
     const result = [];
     for (let i = 0; i < links.length && i < 2000 && result.length < 200; i++) {
         const a = links[i];
@@ -30,7 +31,7 @@ const ANCHORS: &str = r#"(() => {
         result.push([a.href, label.slice(0, 256).toWellFormed()]);
     }
     return result;
-})()"#;
+}"#;
 
 pub(crate) enum LinkAction {
     Open(Url),
@@ -39,10 +40,11 @@ pub(crate) enum LinkAction {
     Ignore,
 }
 
-struct Link {
-    url: Url,
-    origin: String,
-    label: String,
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Link {
+    pub url: Url,
+    pub origin: String,
+    pub label: String,
 }
 
 impl Link {
@@ -77,8 +79,17 @@ pub(crate) struct Links {
 
 impl Links {
     pub(crate) async fn load(target: &mut CdpTargetSession<'_>) -> Result<Option<Self>, CdpError> {
-        let evaluation = crate::isolated::evaluate(target, ANCHORS, true).await?;
-        let entries = evaluation["value"]
+        let all = Self::extract(target, None).await?;
+        Ok((!all.is_empty()).then(|| Self::new(all)))
+    }
+
+    pub(crate) async fn extract(
+        target: &mut CdpTargetSession<'_>,
+        scope: Option<&str>,
+    ) -> Result<Vec<Link>, CdpError> {
+        let evaluation =
+            crate::isolated::scoped(target, scope, ANCHORS, serde_json::Value::Null).await?;
+        let entries = evaluation
             .as_array()
             .ok_or(CdpError::InvalidResponse("visible links"))?;
         let all = entries
@@ -86,7 +97,7 @@ impl Links {
             .take(MAX_LINKS)
             .filter_map(|entry| Link::parse(entry[0].as_str()?, entry[1].as_str()?))
             .collect::<Vec<_>>();
-        Ok((!all.is_empty()).then(|| Self::new(all)))
+        Ok(all)
     }
 
     fn new(all: Vec<Link>) -> Self {

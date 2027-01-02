@@ -20,6 +20,7 @@ pub use external_frame::{
     ExternalFrameSequenceLimits, ExternalFrameSequenceOutput,
     decode_external_frame_png_base64_controlled, decode_external_frame_png_bytes_controlled,
     project_external_frame_png_base64_controlled, project_external_frame_png_bytes_controlled,
+    validated_external_png,
 };
 
 pub use transaction::{

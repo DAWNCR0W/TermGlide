@@ -27,6 +27,10 @@ use thiserror::Error;
 use url::Url;
 
 use crate::graphics::{self, GraphicsProtocol, PixelSize};
+mod document;
+mod snapshot;
+pub use crate::links::Link as ExternalLink;
+pub use document::{PageMetadata, SelectorWait};
 
 /// Caller-selected policy inputs for one isolated external-engine launch.
 #[derive(Debug, Clone, Default)]
@@ -85,8 +89,11 @@ pub struct ExternalRenderedPage {
     pub browser: ExternalBrowserMetadata,
     pub cells: Option<Surface>,
     pub ansi: Option<Vec<u8>>,
+    pub png: Option<Vec<u8>>,
     pub outer_html: Option<String>,
     pub text: Option<String>,
+    pub page: Option<PageMetadata>,
+    pub links: Option<Vec<ExternalLink>>,
     pub accessibility: Option<CdpAccessibilityTree>,
 }
 
@@ -96,10 +103,13 @@ pub enum ExternalOutputKind {
     Inspect,
     SnapshotCells,
     SnapshotAnsi,
+    SnapshotPng { full_page: bool },
     Graphics(GraphicsProtocol),
     DumpCells,
     DumpDom,
     DumpText,
+    DumpMarkdown,
+    DumpLinks,
     DumpAccessibility,
     RenderOnce,
 }
@@ -110,10 +120,13 @@ impl fmt::Display for ExternalOutputKind {
             Self::Inspect => "inspect metadata",
             Self::SnapshotCells => "cell snapshot",
             Self::SnapshotAnsi => "ANSI snapshot",
+            Self::SnapshotPng { .. } => "PNG snapshot",
             Self::Graphics(_) => "terminal graphics",
             Self::DumpCells => "cell dump",
             Self::DumpDom => "DOM dump",
             Self::DumpText => "visible text dump",
+            Self::DumpMarkdown => "Markdown dump",
+            Self::DumpLinks => "web links",
             Self::DumpAccessibility => "accessibility tree dump",
             Self::RenderOnce => "one-shot render",
         })
@@ -123,6 +136,8 @@ impl fmt::Display for ExternalOutputKind {
 /// Errors at the application-owned external-engine boundary.
 #[derive(Debug, Error)]
 pub enum ExternalError {
+    #[error("browser operation cancelled")]
+    Cancelled,
     #[error("external Chrome output does not support {output}")]
     UnsupportedOutput { output: ExternalOutputKind },
     #[error("proxy bypass entries require an explicit proxy endpoint")]
@@ -135,10 +150,22 @@ pub enum ExternalError {
     InvalidTerminalGeometry,
     #[error("external Chrome render limits must be non-zero")]
     InvalidRenderLimits,
+    #[error("expected a valid nonempty CSS selector of at most 2048 bytes")]
+    InvalidSelector,
+    #[error("selector timeout must be between 1 and 120000 milliseconds")]
+    InvalidWaitTimeout,
+    #[error("no visible element matched the selector within {millis} ms")]
+    SelectorTimeout { millis: u128 },
     #[error("external Chrome screenshot did not produce a terminal cell surface")]
     MissingCellSurface,
     #[error("external Chrome screenshot did not produce ANSI output")]
     MissingAnsiOutput,
+    #[error("browser did not return a PNG")]
+    MissingPng,
+    #[error("PNG snapshot exceeds the 16384-pixel side or 16777216-pixel area limit")]
+    SnapshotDimensions,
+    #[error("PNG snapshot exceeds the output limit of {maximum} bytes")]
+    SnapshotQuota { maximum: usize },
     #[error("external Chrome frame generation counter was exhausted")]
     FrameGenerationExhausted,
     #[error("external Chrome DOM dump did not produce outer HTML")]
@@ -147,6 +174,8 @@ pub enum ExternalError {
     DomOutputLimit { actual: usize, maximum: usize },
     #[error("visible page text exceeds the output limit of {maximum} bytes")]
     TextOutputLimit { maximum: usize },
+    #[error("Markdown exceeds the document complexity or output limit ({maximum} bytes)")]
+    MarkdownLimit { maximum: usize },
     #[error("could not read the visible page text")]
     MissingText,
     #[error("external Chrome accessibility tree was not captured for this output")]
@@ -205,14 +234,34 @@ pub async fn render_for_output(
     request: ExternalRenderRequest,
     output: ExternalOutputKind,
 ) -> Result<ExternalRenderedPage, ExternalError> {
+    render_when_ready(request, output, None, &Cancellation::new()).await
+}
+
+/// Optionally wait for a visible element after the page's initial load.
+pub async fn render_when_ready(
+    request: ExternalRenderRequest,
+    output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
+    cancel: &Cancellation,
+) -> Result<ExternalRenderedPage, ExternalError> {
+    if let Some(wait) = wait {
+        wait.validate()?;
+    }
+    if matches!(output, ExternalOutputKind::SnapshotPng { .. }) {
+        snapshot::check_dimensions(
+            f64::from(request.viewport.width),
+            f64::from(request.viewport.height),
+            request.viewport.device_scale,
+        )?;
+    }
     let options = launch_options_for(&request)?;
-    let process = launch_process(options).await?;
+    let process = launch_process(options, cancel).await?;
     let endpoint = process.endpoint().websocket_url();
 
     let CdpRenderOutcome {
         operation,
         close_error,
-    } = render_via_cdp(&endpoint, &request, output).await;
+    } = render_via_cdp(&endpoint, &request, output, wait, cancel).await;
     let browser_shutdown = shutdown_process(process).await.err();
     finish_with_cleanup(operation, cleanup_error(close_error, browser_shutdown))
 }
@@ -237,11 +286,19 @@ pub async fn discover(executable_override: Option<PathBuf>) -> Result<PathBuf, E
 pub async fn diagnose(
     executable_override: Option<PathBuf>,
 ) -> Result<ExternalEngineDiagnostic, ExternalError> {
+    diagnose_controlled(executable_override, &Cancellation::new()).await
+}
+
+/// Run the same isolated diagnostic but let the caller stop a pending launch.
+pub async fn diagnose_controlled(
+    executable_override: Option<PathBuf>,
+    cancel: &Cancellation,
+) -> Result<ExternalEngineDiagnostic, ExternalError> {
     let executable = discover(executable_override).await?;
     let mut options = ExternalEngineLaunchOptions::new(Url::parse("about:blank")?);
     options.executable_override = Some(executable.clone());
 
-    let process = match launch_process(options).await {
+    let process = match launch_process(options, cancel).await {
         Ok(process) => process,
         Err(error) => {
             return Ok(ExternalEngineDiagnostic::Unhealthy { executable, error });
@@ -249,7 +306,10 @@ pub async fn diagnose(
     };
     let executable = process.executable_path().to_path_buf();
     let endpoint = process.endpoint().websocket_url();
-    let (operation, close_error) = diagnose_via_cdp(&endpoint).await;
+    let (operation, close_error) = tokio::select! {
+        _=cancel.cancelled()=>(Err(ExternalError::Cancelled),None),
+        result=diagnose_via_cdp(&endpoint)=>result,
+    };
     let browser_shutdown = shutdown_process(process).await.err();
     match finish_with_cleanup(operation, cleanup_error(close_error, browser_shutdown)) {
         Ok(browser) => Ok(ExternalEngineDiagnostic::Ready {
@@ -293,10 +353,11 @@ pub(crate) fn launch_options_for(
 }
 
 /// Launches a previously validated isolated engine policy on Tokio's blocking worker pool.
-pub(crate) async fn launch_process(
+async fn launch_process(
     options: ExternalEngineLaunchOptions,
+    cancel: &Cancellation,
 ) -> Result<ExternalEngineProcess, ExternalError> {
-    let cancellation = Cancellation::new();
+    let cancellation = cancel.clone();
     tokio::task::spawn_blocking(move || launch_external_engine(&options, &cancellation))
         .await
         .map_err(|source| ExternalError::BlockingTask(source.to_string()))?
@@ -317,8 +378,14 @@ async fn render_via_cdp(
     endpoint: &str,
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
+    cancel: &Cancellation,
 ) -> CdpRenderOutcome {
-    let mut session = match CdpSession::connect(endpoint, CdpLimits::default()).await {
+    let connection = tokio::select! {
+        _=cancel.cancelled()=>return CdpRenderOutcome{operation:Err(ExternalError::Cancelled),close_error:None},
+        result=CdpSession::connect(endpoint,CdpLimits::default())=>result,
+    };
+    let mut session = match connection {
         Ok(session) => session,
         Err(error) => {
             return CdpRenderOutcome {
@@ -328,7 +395,10 @@ async fn render_via_cdp(
         }
     };
 
-    let operation = render_connected_session(&mut session, request, output).await;
+    let operation = tokio::select! {
+        _=cancel.cancelled()=>Err(ExternalError::Cancelled),
+        result=render_connected_session(&mut session, request, output, wait)=>result,
+    };
     let close_error = session.close().await.err();
     CdpRenderOutcome {
         operation,
@@ -359,6 +429,7 @@ async fn render_connected_session(
     session: &mut CdpSession,
     request: &ExternalRenderRequest,
     output: ExternalOutputKind,
+    wait: Option<&SelectorWait>,
 ) -> Result<ExternalRenderedPage, ExternalError> {
     session.set_auto_dismiss_dialogs(true);
     let browser = browser_metadata(session.browser_version().await?);
@@ -371,36 +442,72 @@ async fn render_connected_session(
             request.viewport.device_scale,
         )
         .await?;
+        if matches!(output, ExternalOutputKind::SnapshotPng { .. }) {
+            // Classic scrollbars take layout space and become part of the
+            // page image on Linux. Set this before navigation so responsive
+            // content and cssContentSize see the requested viewport width.
+            page.send(
+                "Emulation.setScrollbarsHidden",
+                serde_json::json!({"hidden":true}),
+            )
+            .await?;
+        }
         let navigation = page.navigate(&request.target).await?;
         if let Some(message) = navigation.error_text.filter(|message| !message.is_empty()) {
             return Err(ExternalError::NavigationFailed { message });
         }
         page.wait_for_load().await?;
+        if let Some(wait) = wait {
+            wait.wait(&mut page).await?;
+        }
         page
     };
 
+    let scope = wait.and_then(|options| options.scope.as_deref());
     let mut rendered = ExternalRenderedPage {
         target: request.target.clone(),
         browser,
         cells: None,
         ansi: None,
+        png: None,
         outer_html: None,
         text: None,
+        page: None,
+        links: None,
         accessibility: None,
     };
     match output {
+        ExternalOutputKind::SnapshotPng { full_page } => {
+            rendered.png = Some(snapshot::capture(&mut page, request, full_page).await?);
+        }
+        ExternalOutputKind::Inspect => {
+            rendered.page = Some(document::inspect(&mut page).await?);
+        }
+        ExternalOutputKind::DumpLinks => {
+            rendered.links = Some(crate::links::Links::extract(&mut page, scope).await?);
+        }
+        ExternalOutputKind::DumpMarkdown => {
+            rendered.text =
+                Some(document::markdown(&mut page, scope, request.limits.max_bytes).await?);
+        }
         ExternalOutputKind::DumpDom => {
-            let root_node_id = page.dom_get_document().await?;
-            let outer_html = page.dom_get_outer_html(root_node_id).await?;
+            let outer_html = if let Some(selector) = scope {
+                document::fragment(&mut page, selector, request.limits.max_bytes, true).await?
+            } else {
+                let root_node_id = page.dom_get_document().await?;
+                page.dom_get_outer_html(root_node_id).await?
+            };
             validate_dom_output(request, &outer_html)?;
             rendered.outer_html = Some(outer_html);
         }
         ExternalOutputKind::DumpText => {
-            rendered.text = Some(
+            rendered.text = Some(if let Some(selector) = scope {
+                document::fragment(&mut page, selector, request.limits.max_bytes, false).await?
+            } else {
                 visible_text(&mut page, request.limits.max_bytes, false)
                     .await?
-                    .text,
-            );
+                    .text
+            });
         }
         ExternalOutputKind::DumpAccessibility => {
             page.accessibility_enable().await?;
@@ -423,8 +530,7 @@ async fn render_connected_session(
                 request.limits.max_bytes,
             )?);
         }
-        ExternalOutputKind::Inspect
-        | ExternalOutputKind::SnapshotCells
+        ExternalOutputKind::SnapshotCells
         | ExternalOutputKind::SnapshotAnsi
         | ExternalOutputKind::DumpCells
         | ExternalOutputKind::RenderOnce => {

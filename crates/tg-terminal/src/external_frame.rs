@@ -569,16 +569,13 @@ fn full_redraw_operations(next: &Surface) -> Result<Vec<TerminalOp>, ExternalFra
     Ok(diff(&empty, next)?)
 }
 
-/// Decodes one raw PNG returned by Chrome `Page.captureScreenshot` into an RGBA surface.
-///
-/// CRC and Adler-32 verification are explicitly enabled. The decoder is driven through
-/// [`png::Reader::finish`] before this function returns, so IEND, trailing chunks, and their CRC
-/// failures are not accepted after the first image frame.
-pub fn decode_external_frame_png_bytes_controlled(
-    png_bytes: &[u8],
+type CheckedReader<'a> = (png::Reader<Cursor<&'a [u8]>>, usize);
+
+fn checked_reader<'a>(
+    png_bytes: &'a [u8],
     decode_limits: ExternalFrameDecodeLimits,
     control: &TerminalTransactionControl<'_>,
-) -> Result<RgbaSurface, ExternalFrameError> {
+) -> Result<CheckedReader<'a>, ExternalFrameError> {
     control.checkpoint()?;
     decode_limits.validate()?;
     if png_bytes.len() > decode_limits.max_png_bytes {
@@ -602,7 +599,7 @@ pub fn decode_external_frame_png_bytes_controlled(
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     // The configured reader retains strict checksum verification while consuming the complete
     // frame and IEND. Text and ICC payloads are skipped only to avoid retaining unused metadata.
-    let mut reader = decoder.read_info()?;
+    let reader = decoder.read_info()?;
     control.checkpoint()?;
 
     let (width, height, animated) = {
@@ -624,6 +621,21 @@ pub fn decode_external_frame_png_bytes_controlled(
         });
     }
     control.checkpoint()?;
+    Ok((reader, decoded_capacity))
+}
+
+/// Decodes one raw PNG returned by Chrome `Page.captureScreenshot` into an RGBA surface.
+///
+/// CRC and Adler-32 verification are explicitly enabled. The decoder is driven through
+/// [`png::Reader::finish`] before this function returns, so IEND, trailing chunks, and their CRC
+/// failures are not accepted after the first image frame.
+pub fn decode_external_frame_png_bytes_controlled(
+    png_bytes: &[u8],
+    decode_limits: ExternalFrameDecodeLimits,
+    control: &TerminalTransactionControl<'_>,
+) -> Result<RgbaSurface, ExternalFrameError> {
+    let (mut reader, decoded_capacity) = checked_reader(png_bytes, decode_limits, control)?;
+    let (width, height) = (reader.info().width, reader.info().height);
     let mut decoded = zeroed_bytes(decoded_capacity)?;
     let output = reader.next_frame(&mut decoded)?;
     control.checkpoint()?;
@@ -663,6 +675,34 @@ pub fn decode_external_frame_png_base64_controlled(
     decode_limits: ExternalFrameDecodeLimits,
     control: &TerminalTransactionControl<'_>,
 ) -> Result<RgbaSurface, ExternalFrameError> {
+    let png_bytes = decode_base64(png_base64, decode_limits, control)?;
+    decode_external_frame_png_bytes_controlled(&png_bytes, decode_limits, control)
+}
+
+/// Return Chrome's original PNG, after validating bounded dimensions, the
+/// complete image stream and trailing checksums. No second RGBA image is needed.
+pub fn validated_external_png(
+    png_base64: &str,
+    decode_limits: ExternalFrameDecodeLimits,
+    control: &TerminalTransactionControl<'_>,
+) -> Result<Vec<u8>, ExternalFrameError> {
+    let bytes = decode_base64(png_base64, decode_limits, control)?;
+    {
+        let (mut reader, _) = checked_reader(&bytes, decode_limits, control)?;
+        while reader.next_row()?.is_some() {
+            control.checkpoint()?;
+        }
+        reader.finish()?;
+        control.checkpoint()?;
+    }
+    Ok(bytes)
+}
+
+fn decode_base64(
+    png_base64: &str,
+    decode_limits: ExternalFrameDecodeLimits,
+    control: &TerminalTransactionControl<'_>,
+) -> Result<Vec<u8>, ExternalFrameError> {
     control.checkpoint()?;
     decode_limits.validate()?;
     if png_base64.len() > decode_limits.max_base64_bytes {
@@ -695,7 +735,7 @@ pub fn decode_external_frame_png_base64_controlled(
         });
     }
     control.checkpoint()?;
-    decode_external_frame_png_bytes_controlled(&png_bytes, decode_limits, control)
+    Ok(png_bytes)
 }
 
 /// Decodes raw Chrome screenshot bytes and delegates terminal rendering to the existing bounded
@@ -1012,6 +1052,7 @@ mod tests {
         let png = rgba_png(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255])?;
         let encoded = BASE64.encode(&png);
 
+        assert_eq!(validated_external_png(&encoded, limits(), &control)?, png);
         let rgba = decode_external_frame_png_base64_controlled(&encoded, limits(), &control)?;
         assert_eq!(rgba.width(), 2);
         assert_eq!(rgba.height(), 1);
@@ -1168,6 +1209,10 @@ mod tests {
             return Err("encoded PNG was unexpectedly empty".into());
         };
         *last ^= 0xff;
+        assert!(matches!(
+            validated_external_png(&BASE64.encode(&corrupt), limits(), &control),
+            Err(ExternalFrameError::Png(_))
+        ));
         assert!(matches!(
             decode_external_frame_png_bytes_controlled(&corrupt, limits(), &control),
             Err(ExternalFrameError::Png(_))

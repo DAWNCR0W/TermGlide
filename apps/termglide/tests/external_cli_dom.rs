@@ -34,7 +34,10 @@ fn chrome_cli_e2e_dumps_dom_and_fails_closed_on_dom_quota() -> TestResult {
 
     let mut temp_root = TestTempRoot::new()?;
     let checks = run_dom_checks(&executable, temp_root.path())
-        .and_then(|()| run_visible_text_checks(&executable, temp_root.path()));
+        .and_then(|()| run_visible_text_checks(&executable, temp_root.path()))
+        .and_then(|()| run_ready_checks(&executable, temp_root.path()))
+        .and_then(|()| run_png_checks(&executable, temp_root.path()))
+        .and_then(|()| run_markdown_checks(&executable, temp_root.path()));
     let cleanup = temp_root.verify_empty_and_remove();
 
     match (checks, cleanup) {
@@ -114,6 +117,171 @@ fn run_visible_text_checks(executable: &Path, temp_root: &Path) -> TestResult {
     let quota = run_bounded_child(quota, "visible text quota")?;
     require_failure_with_stderr(&quota, "visible text quota", "exceeds the output limit")?;
     assert!(quota.stdout.bytes.is_empty());
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_ready_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    let document = r#"<!doctype html><meta charset="utf-8">
+        <a hidden class="ready" href="https://example.com/hidden">Hidden</a>
+        <a href="mailto:test@example.com">Mail</a>
+        <a href="https://user:pass@example.com/">Credentials</a>
+        <script>
+        document.querySelectorAll=()=>{throw Error('page override')};
+        setTimeout(()=>{
+            const a=document.createElement('a');
+            a.href='https://example.com/guide';
+            a.className='ready';
+            a.innerText='한글';
+            document.body.append(a);
+        },200);
+        </script>"#;
+    let url = format!(
+        "data:text/html;charset=utf-8,{}",
+        url::form_urlencoded::byte_serialize(document.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    );
+    let mut command = chrome_command(temp_root, executable);
+    command.args([
+        "dump",
+        "--format",
+        "links",
+        "--wait-for",
+        ".ready",
+        "--wait-timeout-ms",
+        "5000",
+        &url,
+    ]);
+    let links = run_bounded_child(command, "delayed links")?;
+    require_success(&links, "delayed links")?;
+    let parsed: serde_json::Value = serde_json::from_slice(&links.stdout.bytes)?;
+    assert_eq!(
+        parsed,
+        serde_json::json!([{"label":"한글","origin":"https://example.com","url":"https://example.com/guide"}])
+    );
+    let mut selected = chrome_command(temp_root, executable);
+    selected.args([
+        "dump",
+        "--format",
+        "text",
+        "--select",
+        ".ready",
+        "--wait-for",
+        "body",
+        &url,
+    ]);
+    let element = run_bounded_child(selected, "selected visible text")?;
+    require_success(&element, "selected visible text")?;
+    assert_eq!(std::str::from_utf8(&element.stdout.bytes)?, "한글");
+    for (selector, error) in [
+        ("[", "valid nonempty CSS selector"),
+        ("#absent", "no visible element"),
+    ] {
+        let mut command = chrome_command(temp_root, executable);
+        command.args([
+            "--wait-for",
+            selector,
+            "--wait-timeout-ms",
+            "800",
+            "dump",
+            "--format",
+            "text",
+            DATA_HTML_FIXTURE,
+        ]);
+        let output = run_bounded_child(command, "selector rejection")?;
+        require_failure_with_stderr(&output, "selector rejection", error)?;
+        assert!(output.stdout.bytes.is_empty());
+    }
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_markdown_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    let html = r#"<!doctype html><meta charset=utf-8>
+        <h1>서울 안내서</h1>
+        <p>See <strong>local</strong> <a href="https://example.com/a(b)">문서</a>.</p>
+        <ol start="3"><li>Three</li><li>Four</li></ol>
+        <table><tr><th>Stop</th><th>Time</th></tr><tr><td>A|B</td><td>12</td></tr></table>
+        <pre><code class="language-rust">fn main() { /* ``` */ }</code></pre>
+        <p hidden>HiddenTitle</p>
+        <p><a href="javascript:alert(1)">Note</a></p>
+        <input value="PrivateInput"><textarea>PrivateInput</textarea>
+        <img alt="Local illustration" src="data:,">"#;
+    let url = format!(
+        "data:text/html;charset=utf-8,{}",
+        url::form_urlencoded::byte_serialize(html.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
+    );
+    let mut command = chrome_command(temp_root, executable);
+    command.args(["dump", "--format", "markdown", &url]);
+    let result = run_bounded_child(command, "Markdown export")?;
+    require_success(&result, "Markdown export")?;
+    let text = std::str::from_utf8(&result.stdout.bytes)?;
+    assert!(text.contains("# 서울 안내서"));
+    assert!(text.contains("See **local** [문서](https://example.com/a%28b%29)."));
+    assert!(text.contains("3. Three\n4. Four"));
+    assert!(text.contains("| A\\|B | 12 |"));
+    assert!(text.contains("````rust\nfn main()"));
+    assert!(text.contains("Local illustration"));
+    for forbidden in ["javascript:", "PrivateInput", "HiddenTitle", "data:,"] {
+        assert!(!text.contains(forbidden));
+    }
+    assert_temp_root_empty(temp_root)?;
+    Ok(())
+}
+
+fn run_png_checks(executable: &Path, temp_root: &Path) -> TestResult {
+    use tg_core::{Cancellation, SystemClock};
+    use tg_terminal::{TerminalTransactionControl, decode_external_frame_png_bytes_controlled};
+    // A classic scrollbar would occupy the last 14 pixels and shrink the
+    // measured content width. Check both the requested width and edge pixel.
+    let target = "data:text/html,%3C!doctype%20html%3E%3Cstyle%3E::-webkit-scrollbar%7Bwidth:14px;background:%23fcfcfc%7Dbody%7Bmargin%3A0%3Bheight%3A640px%3Bbackground%3A%23123456%7D%3C/style%3E%3Cbody%3E";
+    let path = temp_root.join("capture.png");
+    for (full, height) in [(false, 180), (true, 640)] {
+        let mut command = chrome_command(temp_root, executable);
+        command
+            .args(["snapshot", "--format", "png", "--output"])
+            .arg(&path);
+        if full {
+            command.arg("--full-page");
+        }
+        command.arg(target);
+        let result = run_bounded_child(command, "PNG capture")?;
+        require_success(&result, "PNG capture")?;
+        assert!(result.stdout.bytes.is_empty());
+        let bytes = fs::read(&path)?;
+        let cancel = Cancellation::new();
+        let clock = SystemClock::default();
+        let control = TerminalTransactionControl::new(&cancel, &clock, None);
+        let image =
+            decode_external_frame_png_bytes_controlled(&bytes, Default::default(), &control)?;
+        assert_eq!((image.width(), image.height()), (320, height));
+        let pixel = image.pixels().last().ok_or("empty PNG")?;
+        assert_eq!((pixel.red, pixel.green, pixel.blue), (18, 52, 86));
+    }
+    let previous = fs::read(&path)?;
+    let mut command = chrome_command(temp_root, executable);
+    command
+        .args([
+            "snapshot",
+            "--format",
+            "png",
+            "--data-limit",
+            "4",
+            "--output",
+        ])
+        .arg(&path)
+        .arg(target);
+    let result = run_bounded_child(command, "PNG quota")?;
+    require_failure_with_stderr(
+        &result,
+        "PNG quota",
+        "PNG snapshot exceeds the output limit",
+    )?;
+    assert_eq!(previous, fs::read(&path)?);
+    fs::remove_file(path)?;
     assert_temp_root_empty(temp_root)?;
     Ok(())
 }

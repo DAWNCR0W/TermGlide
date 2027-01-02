@@ -450,3 +450,48 @@ fn display_paths(paths: &[PathBuf]) -> String {
 fn test_error(message: String) -> Box<dyn Error> {
     Box::new(io::Error::other(message))
 }
+
+/// Interrupt a real command while a loopback navigation is pending. Signalling
+/// the CLI alone must clean up its supervised child and keep an old file intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn terminated_snapshot_cleans_its_profile_and_preserves_existing_output() -> TestResult {
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    let chrome = match discover_external_engine(None) {
+        Ok(path) => path,
+        Err(ExternalEngineError::ExecutableNotFound) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut root = TestRoot::new()?;
+    let path = root.path().join("existing.png");
+    fs::write(&path, b"original")?;
+    let server = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut command = chrome_command(root.path(), &chrome);
+    command
+        .args(["snapshot", "--format", "png", "--output"])
+        .arg(&path)
+        .arg(format!("http://{}/pending", server.local_addr()?));
+    let child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()?;
+    let id = child.id().ok_or("child not running")?;
+    let (pending, _) = timeout(COMMAND_TIMEOUT, server.accept()).await??;
+    let status = Command::new("kill")
+        .args(["-TERM", &id.to_string()])
+        .status()?;
+    assert!(status.success());
+    let output = timeout(Duration::from_secs(8), child.wait_with_output()).await??;
+    drop(pending);
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&path)?, b"original");
+    fs::remove_file(path)?;
+    root.verify_empty_and_remove()
+}

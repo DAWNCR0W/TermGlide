@@ -43,6 +43,7 @@ jobs:
         run: cargo check --locked --workspace --all-targets
       - name: Check the Chrome installation
         if: runner.os == 'Linux' || runner.os == 'Windows'
+        timeout-minutes: 7
         shell: bash
         run: bash .github/scripts/check-chrome.sh
       - name: Test signing and notarization with mock Apple tools

@@ -42,6 +42,37 @@ fn run_limit_checks(temp_root: &Path) -> TestResult {
     // A deliberately missing path makes an accidental launch visible in the diagnostic.
     let never_launched = temp_root.join("must-not-launch-chrome");
 
+    for (args, reason) in [
+        (
+            vec!["dump", "--format", "cells", "--select", "body"],
+            "--select supports",
+        ),
+        (
+            vec!["dump", "--wait-timeout-ms", "350"],
+            "--wait-timeout-ms requires",
+        ),
+        (
+            vec!["snapshot", "--full-page", "--output", "page.txt"],
+            "--full-page requires",
+        ),
+        (
+            vec![
+                "--viewport",
+                "8192x8192",
+                "snapshot",
+                "--format",
+                "png",
+                "--output",
+                "page.png",
+            ],
+            "area limit",
+        ),
+    ] {
+        let mut command = chrome_command(temp_root, &never_launched);
+        command.args(args).arg(DATA_HTML_FIXTURE);
+        assert_prelaunch_rejection(command, "unsupported output options", reason, temp_root)?;
+    }
+
     let mut frames = chrome_command(temp_root, &never_launched);
     frames.args(["--max-fps", "20", DATA_HTML_FIXTURE]);
     assert_prelaunch_rejection(
