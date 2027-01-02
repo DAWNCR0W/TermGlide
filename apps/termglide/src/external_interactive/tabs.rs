@@ -44,6 +44,9 @@ struct Tab {
     saved: Option<Controls>,
     zoom: Option<super::LayoutDensity>,
     frozen: bool,
+    // This belongs to the tab itself so reordering and lazy reloads preserve
+    // the last viewed tab even when there is no live Chrome target.
+    visited: u64,
 }
 
 impl Tab {
@@ -57,6 +60,7 @@ impl Tab {
             saved: None,
             zoom: None,
             frozen: false,
+            visited: 0,
         }
     }
     fn label(&self) -> String {
@@ -131,6 +135,7 @@ impl Tabs {
             return Err(Error::InvalidRequest { field: "tab count" });
         }
         let mut entries = vec![Tab::pending(first.clone())];
+        entries[0].visited = 1;
         for raw in others {
             let url = permitted(raw).ok_or(Error::InvalidRequest { field: "tab URL" })?;
             entries.push(Tab::pending(url));
@@ -162,6 +167,39 @@ impl Tabs {
 
     fn titles(&self) -> Vec<String> {
         self.entries.iter().map(Tab::label).collect()
+    }
+
+    fn recent(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, tab)| *i != self.active && tab.visited > 0)
+            .max_by_key(|(_, tab)| tab.visited)
+            .map(|(i, _)| i)
+    }
+
+    fn record_visit(&mut self, index: usize) {
+        let last = self
+            .entries
+            .iter()
+            .map(|t| t.visited)
+            .max()
+            .unwrap_or_default();
+        self.entries[index].visited = last.saturating_add(1);
+        self.active = index;
+    }
+
+    fn move_active(&mut self, delta: isize) -> bool {
+        let Some(destination) = self
+            .active
+            .checked_add_signed(delta)
+            .filter(|n| *n < self.entries.len())
+        else {
+            return false;
+        };
+        self.entries.swap(self.active, destination);
+        self.active = destination;
+        true
     }
 
     pub(super) fn strip(
@@ -214,8 +252,10 @@ impl Tabs {
             match cdp.close_page(&id).await {
                 Ok(()) => {
                     let title = std::mem::take(&mut tab.title);
+                    let visited = tab.visited;
                     *tab = Tab::pending(url);
                     tab.title = title;
+                    tab.visited = visited;
                     self.retire(id);
                     released += 1;
                 }
@@ -478,7 +518,7 @@ impl State {
             };
             self.layout_density = tab.zoom.or(self.default_density);
         }
-        self.tabs.active = index;
+        self.tabs.record_visit(index);
         // Chrome freezes only background targets. Keep a single active renderer
         // and resume a frozen page before requesting a new screenshot from it.
         if save && changed && self.tabs.freeze_background {
@@ -591,6 +631,11 @@ fn key_command(input: &InputEvent) -> Option<Command> {
     }
     if modifiers.contains(Modifiers::CONTROL) {
         return match code {
+            KeyCode::Character('t' | 'T') if modifiers.contains(Modifiers::SHIFT) => {
+                Some(Command::Reopen)
+            }
+            KeyCode::PageUp if modifiers.contains(Modifiers::SHIFT) => Some(Command::MoveLeft),
+            KeyCode::PageDown if modifiers.contains(Modifiers::SHIFT) => Some(Command::MoveRight),
             KeyCode::Character('t' | 'T') => Some(Command::New),
             KeyCode::Character('w' | 'W') => Some(Command::Close),
             KeyCode::Character('n' | 'N') | KeyCode::PageDown => Some(Command::Next),
@@ -602,6 +647,7 @@ fn key_command(input: &InputEvent) -> Option<Command> {
     }
     if modifiers.contains(Modifiers::ALT) {
         return match code {
+            KeyCode::Character('0') => Some(Command::Recent),
             KeyCode::Character(c @ '1'..='9') => Some(Command::Switch((*c as u8 - b'1') as usize)),
             KeyCode::Character('u' | 'U') => Some(Command::Reopen),
             _ => None,
@@ -650,11 +696,14 @@ pub(super) async fn route(
                     }
                 }
             }
-            Some(Palette::new(
-                &state.tabs.titles(),
-                state.tabs.active,
-                !state.tabs.closed.is_empty(),
-            ))
+            Some(
+                Palette::new(
+                    &state.tabs.titles(),
+                    state.tabs.active,
+                    !state.tabs.closed.is_empty(),
+                )
+                .with_hosts(state.tabs.entries.iter().map(|tab| tab.url.host_str())),
+            )
         };
         return Ok(Some(Action::Render));
     }
@@ -699,6 +748,38 @@ pub(super) async fn route(
                 .await?
         }
         Command::Close => state.close_tab(engine, cancel, clock).await?,
+        Command::Duplicate => {
+            state
+                .refresh_location(&mut engine.cdp, &engine.target_session_id)
+                .await?;
+            if matches!(state.target.scheme(), "http" | "https" | "file" | "data") {
+                state
+                    .new_tab(engine, state.target.clone(), cancel, clock)
+                    .await?
+            } else {
+                state.controls.notice = Some("This page has no reusable address");
+                Action::Controls
+            }
+        }
+        Command::Recent => {
+            if let Some(index) = state.tabs.recent() {
+                state.select_tab(engine, index, true, cancel, clock).await?
+            } else {
+                state.controls.notice = Some("No previous tab yet");
+                Action::Controls
+            }
+        }
+        Command::MoveLeft | Command::MoveRight => {
+            let moved = state
+                .tabs
+                .move_active(if command == Command::MoveLeft { -1 } else { 1 });
+            state.controls.notice = if moved {
+                None
+            } else {
+                Some("Tab is already at the edge")
+            };
+            Action::Controls
+        }
         Command::Reopen => {
             if count < LIMIT
                 && let Some(url) = state.tabs.closed.pop_back()
@@ -741,7 +822,7 @@ pub(super) async fn route(
         }
         Command::Help => {
             state.controls.address = None;
-            state.controls.view = View::Help;
+            state.controls.show(View::Help);
             Action::Render
         }
         Command::Reader => {
@@ -750,7 +831,7 @@ pub(super) async fn route(
             Action::Render
         }
         Command::Find => {
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             state.start_find()
         }
         Command::Hints => state.open_hints(engine).await?,
@@ -771,13 +852,13 @@ pub(super) async fn route(
             controls::history(engine, state, if command == Command::Back { -1 } else { 1 }).await?
         }
         Command::Reload => {
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             state.controls.address = None;
             controls::reload(engine).await?
         }
         Command::ZoomIn | Command::ZoomOut => {
             state.controls.address = None;
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
             apply_zoom(
                 running,
                 state,
@@ -803,6 +884,30 @@ pub(super) async fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_tabs_follow_the_document_across_reordering_and_close() -> Result<(), Error> {
+        let first = Url::parse("https://a.test/")?;
+        let mut tabs = Tabs::new(
+            &first,
+            &["https://b.test".into(), "https://c.test".into()],
+            false,
+        )?;
+        assert_eq!(tabs.recent(), None);
+        assert!(!tabs.move_active(-1));
+        tabs.record_visit(2);
+        assert_eq!(tabs.recent(), Some(0));
+        assert!(tabs.move_active(-1));
+        assert!(tabs.move_active(-1));
+        assert_eq!(tabs.entries[tabs.active].url.host_str(), Some("c.test"));
+        assert_eq!(tabs.recent(), Some(1));
+        tabs.record_visit(1);
+        assert_eq!(tabs.recent(), Some(0));
+        tabs.entries.remove(0);
+        tabs.active = 0;
+        assert_eq!(tabs.recent(), None);
+        Ok(())
+    }
 
     #[test]
     fn returning_to_an_opener_uses_its_live_id_or_an_adjacent_tab() -> Result<(), Error> {

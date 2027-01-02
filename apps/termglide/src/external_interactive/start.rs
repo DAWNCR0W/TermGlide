@@ -22,7 +22,7 @@ pub(super) enum Start {
 fn demo(state: &mut State, key: KeyCode) -> Result<Start, Error> {
     state.target = url::Url::parse(&crate::demo_url())?;
     state.controls.address = None;
-    state.controls.view = View::Page;
+    state.controls.show(View::Page);
     state.local_keys.consume(&key);
     Ok(Start::Navigate)
 }
@@ -206,7 +206,7 @@ pub(super) async fn prompt<S: Stream<Item = Result<InteractiveEvent, Interactive
                         };
                         state.target = url;
                         state.controls.address = None;
-                        state.controls.view = View::Page;
+                        state.controls.show(View::Page);
                         state.local_keys.consume(&KeyCode::Enter);
                         return Ok(Start::Navigate);
                     }

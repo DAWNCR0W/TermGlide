@@ -11,6 +11,8 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Added
 
+- Toggle between recent tabs with `Alt-0`, reorder tabs with `Ctrl-Shift-PageUp/Down`,
+  and use the command palette to duplicate a URL or search by host.
 - Save a viewport or full-page PNG, dump Markdown or links, and use CSS selectors
   to wait for dynamic content or extract a single visible region.
 - Inspect the loaded page's title, HTTP status and dimensions without taking a screenshot.
@@ -30,6 +32,10 @@ All notable changes to TermGlide are recorded here. The project follows Semantic
 
 ### Fixed
 
+- Restore the previous reader or filtered link list when closing a panel. Support
+  mouse selection and multi-word filtering by label, origin and path.
+- Keep labels that fit inside menus readable in hybrid mode. Decode non-interlaced
+  screenshots directly into the output surface a row at a time.
 - Stop Chrome and clean up temporary profiles when a scripted command is interrupted.
   Keep terminal control sequences in HTML out of interactive output.
 - Show readable page content while slow resources are loading. Respond to `Ctrl-C`

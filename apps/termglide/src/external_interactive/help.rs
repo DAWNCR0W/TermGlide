@@ -21,6 +21,7 @@ const TABS: &[Shortcut] = &[
     ("Ctrl-W", "Close tab"),
     ("Ctrl-N / P", "Next / previous"),
     ("Alt-1..9", "Go to a tab"),
+    ("Alt-0", "Last viewed tab"),
     ("Alt-Enter", "Open in new tab"),
     ("Alt-U", "Reopen last URL"),
 ];

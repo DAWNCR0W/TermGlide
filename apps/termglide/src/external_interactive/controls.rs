@@ -28,6 +28,7 @@ pub(super) enum View {
 
 pub(super) struct Controls {
     pub(super) view: View,
+    panels: Vec<View>,
     pub(super) address: Option<Location>,
     pub(super) notice: Option<&'static str>,
     pub(super) search_template: String,
@@ -57,6 +58,48 @@ impl LocalKeys {
 }
 
 impl Controls {
+    // Each tab retains at most one instance of each local panel. Jumping
+    // back to an earlier one restores its query and discards panels above it.
+    pub(super) fn show(&mut self, next: View) {
+        use std::mem::discriminant;
+        if matches!(next, View::Page) {
+            self.panels.clear();
+            self.view = next;
+        } else if discriminant(&next) == discriminant(&self.view) {
+            self.view = next;
+        } else if let Some(index) = self
+            .panels
+            .iter()
+            .position(|view| discriminant(view) == discriminant(&next))
+        {
+            self.view = self.panels.remove(index);
+            self.panels.truncate(index);
+        } else {
+            let previous = std::mem::replace(&mut self.view, next);
+            if !matches!(previous, View::Page) {
+                self.panels.push(previous);
+            }
+        }
+    }
+
+    fn back(&mut self) {
+        self.view = self.panels.pop().unwrap_or(View::Page);
+    }
+
+    pub(super) fn resize(&mut self, columns: u16, rows: u16) {
+        for view in self
+            .panels
+            .iter_mut()
+            .chain(std::iter::once(&mut self.view))
+        {
+            match view {
+                View::Reader(reader) => reader.resize(columns, rows),
+                View::Links(links) => links.reset_pointer(),
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn fresh(&self, home: bool) -> Self {
         Self::new(
             InteractiveOptions {
@@ -69,6 +112,7 @@ impl Controls {
     pub(super) fn new(options: InteractiveOptions, home: bool) -> Self {
         Self {
             view: if home { View::Help } else { View::Page },
+            panels: Vec::new(),
             address: home.then(Location::default),
             notice: None,
             search_template: options.search_template,
@@ -99,7 +143,7 @@ impl ExternalInteractiveState {
                 if let Some(article) = snapshot.article_start {
                     reader.jump_to_article(&article);
                 }
-                self.controls.view = View::Reader(reader);
+                self.controls.show(View::Reader(reader));
             }
             _ => self.controls.notice = Some("No readable text on this page"),
         }
@@ -137,7 +181,7 @@ impl ExternalInteractiveState {
             return find.draw(out, self.rows, self.columns);
         }
         let text = if let Some(hints) = &self.hints {
-            hints.status()
+            hints.status(self.columns)
         } else if let Some(notice) = controls.notice {
             format!(" {notice}   g URL   ? Help   Ctrl-C Quit ")
         } else {
@@ -243,7 +287,7 @@ pub(super) async fn navigate(
                 settle_navigation(&mut target).await?;
             }
             state.target = url;
-            state.controls.view = View::Page;
+            state.controls.show(View::Page);
         }
         Ok(_) | Err(tg_network::CdpError::Protocol(_) | tg_network::CdpError::Timeout) => {
             state.controls.notice = Some("Could not load page");
@@ -441,7 +485,7 @@ async fn route_input(
             state.rows.saturating_sub(1),
         ) {
             LinkAction::Close => {
-                state.controls.view = View::Page;
+                state.controls.back();
                 Ok(Action::Render)
             }
             LinkAction::Open(url) if in_new_tab => {
@@ -504,20 +548,20 @@ async fn route_input(
             Ok(Action::Controls)
         }
         KeyCode::Escape if !on_page => {
-            state.controls.view = View::Page;
+            state.controls.back();
             Ok(Action::Render)
         }
         KeyCode::Function(1) | KeyCode::Character('?') if plain => {
-            state.controls.view = if matches!(state.controls.view, View::Help) {
-                View::Page
+            if matches!(state.controls.view, View::Help) {
+                state.controls.back();
             } else {
-                View::Help
-            };
+                state.controls.show(View::Help);
+            }
             Ok(Action::Render)
         }
         KeyCode::Function(2) | KeyCode::Character('r') if plain => {
             if matches!(state.controls.view, View::Reader(_)) {
-                state.controls.view = View::Page;
+                state.controls.back();
             } else {
                 state.open_reader(engine).await;
             }
@@ -525,7 +569,7 @@ async fn route_input(
         }
         KeyCode::Function(3) | KeyCode::Character('f') if plain => {
             if matches!(state.controls.view, View::Links(_)) {
-                state.controls.view = View::Page;
+                state.controls.back();
                 return Ok(Action::Render);
             }
             open_links(engine, state).await
@@ -567,7 +611,7 @@ pub(super) async fn open_links(
     let mut target = engine.cdp.session(engine.target_session_id.clone())?;
     match Links::load(&mut target).await {
         Ok(Some(links)) => {
-            state.controls.view = View::Links(links);
+            state.controls.show(View::Links(links));
             Ok(Action::Render)
         }
         result => {
@@ -590,7 +634,7 @@ pub(super) async fn history(
     let mut target = engine.cdp.session(engine.target_session_id.clone())?;
     if target.try_navigate_history_delta(delta).await? {
         settle_navigation(&mut target).await?;
-        state.controls.view = View::Page;
+        state.controls.show(View::Page);
         Ok(Action::Render)
     } else {
         state.controls.notice = Some(if delta < 0 {
@@ -614,6 +658,28 @@ pub(super) async fn reload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_nested_panels_restores_search_without_growing_history() {
+        let mut controls = Controls::new(InteractiveOptions::default(), false);
+        let mut reader = Reader::new("start\n마지막\nend", 36, 2);
+        reader.start_search();
+        reader.handle_input(&InputEvent::Paste("마지막".into()));
+        controls.show(View::Reader(reader));
+        for _ in 0..32 {
+            controls.show(View::Help);
+            controls.resize(20, 3);
+            controls.back();
+            assert!(
+                matches!(&controls.view,View::Reader(reader) if reader.status().starts_with("Find /마지막"))
+            );
+            assert!(controls.panels.is_empty());
+        }
+        controls.show(View::Help);
+        controls.show(View::Page);
+        controls.back();
+        assert!(matches!(controls.view, View::Page));
+    }
 
     #[test]
     fn local_keys_keep_overlapping_releases_and_press_only_terminals_bounded() {

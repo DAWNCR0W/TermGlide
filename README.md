@@ -93,12 +93,15 @@ cargo build --locked --release -p termglide
 
 | Action | Keys |
 | --- | --- |
-| Search tabs and commands in English or Korean | `Ctrl-K` or `F4` |
+| Search titles, hosts and commands in English or Korean | `Ctrl-K` or `F4` |
 | Create or close a tab | `Ctrl-T`, `Ctrl-W` |
 | Next or previous tab | `Ctrl-N`, `Ctrl-P` or `Ctrl-PageDown`, `Ctrl-PageUp` |
 | Jump to a tab | `Alt-1` through `Alt-9` or click its title |
+| Return to the last viewed tab | `Alt-0` |
+| Move the current tab left or right | `Ctrl-Shift-PageUp` or `Ctrl-Shift-PageDown` |
+| Open another copy of the URL | `Ctrl-K`, type `duplicate`, then `Enter` |
 | Open the selected link or address in a new tab | `Alt-Enter` |
-| Reopen the most recently closed URL | `Alt-U` |
+| Reopen the most recently closed URL | `Alt-U`, or `Ctrl-Shift-T` if the terminal reports Shift |
 
 The default start prompt runs before Chrome launches. Use `--tab URL` up to 15 times
 alongside the primary address. Each extra tab loads on first selection. A session can
@@ -180,7 +183,8 @@ units or 2,000 matches. Search skips typed form values and editable content.
 
 Try `h` on a page with links, buttons or text fields. Type the one or two letters next to
 the control you want. You can also use `Tab` or `Shift-Tab` to select a label, then `Enter`
-to click or `Alt-Enter` to open a web link in a new tab. Use `Backspace` to clear a prefix
+to click or `Alt-Enter` to open a web link in a new tab. The status bar previews
+the selected control's name and the link's origin when there is space. Use `Backspace` to clear a prefix
 and `Esc` to cancel. Use `F6` while typing in a form.
 
 Hints mark up to 200 visible controls in the main document. They stay on a still image
@@ -196,8 +200,11 @@ content, including menus. The reader keeps a snapshot
 of up to 128 KiB. Use `j` and `k` to scroll a line, or `o` and `Enter` to jump to a
 heading. Press `Ctrl-R` to capture the latest text and keep your place when possible. The link
 picker examines the first 2,000 document links and lists up to 200 visible HTTP(S) destinations.
-Opening a link navigates the current tab to its URL. For buttons and script-driven controls,
-use click hints or the mouse.
+Type words from the label, site or path in any order. The filter ignores the query and
+fragment. Use the mouse wheel or arrow keys to move, then click a row or press `Enter`.
+`Alt-Enter` opens it in a new tab. Closing the link picker or help with `Esc` returns
+you to the previous panel, including your reading position and search.
+For buttons and script-driven controls, use click hints or the mouse.
 Use `--renderer halfblock` or `--renderer cells` if your font lacks the block glyphs.
 
 ## Automation

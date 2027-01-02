@@ -263,3 +263,40 @@ async fn clicking_a_popup_opens_a_tab_and_preserves_the_opener() -> TestResult {
     assert!(after_popup.contains("Opener content"));
     Ok(())
 }
+
+#[tokio::test]
+async fn a_duplicate_gets_a_fresh_dom_and_last_tab_tracks_reordering() -> TestResult {
+    let document = r#"<!doctype html>
+        <p id="result">Fresh original</p>
+        <script>document.onkeydown = e => {
+            if (e.key==='x') document.getElementById("result").textContent="Edited original";
+        };</script>"#;
+    let mut events = Vec::from(key(KeyCode::Character('x'), Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.extend(ctrl('k'));
+    events.push(input(InputEvent::Paste("탭 복제".into())));
+    events.extend(key(KeyCode::Enter, Modifiers::empty()));
+    events.extend(key(KeyCode::Function(2), Modifiers::empty()));
+    events.extend(key(KeyCode::PageUp, Modifiers::CONTROL | Modifiers::SHIFT));
+    events.extend(alt('0'));
+    events.extend(alt('0'));
+    events.extend(ctrl('w'));
+    events.push(InteractiveEvent::Quit);
+    let Some(ansi) = run_fixture(document, stream::iter(events)).await? else {
+        return Ok(());
+    };
+    let mut output = ansi.as_str();
+    for marker in [
+        "Edited original",
+        "Fresh original",
+        "Edited original",
+        "Fresh original",
+        "Edited original",
+    ] {
+        let (_, rest) = output
+            .split_once(marker)
+            .ok_or_else(|| format!("missing {marker} after duplicate and last-tab movement"))?;
+        output = rest;
+    }
+    Ok(())
+}

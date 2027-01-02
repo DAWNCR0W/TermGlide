@@ -15,6 +15,10 @@ pub(super) enum Command {
     Close,
     Next,
     Previous,
+    Recent,
+    Duplicate,
+    MoveLeft,
+    MoveRight,
     Reopen,
     Unload,
     Address,
@@ -32,7 +36,7 @@ pub(super) enum Command {
     Quit,
 }
 
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let text = &text[..text.floor_char_boundary(1024)];
     text.chars()
         .filter(|c| {
@@ -48,7 +52,7 @@ fn clean(text: &str) -> String {
         .join(" ")
 }
 
-fn fit(text: &str, width: usize) -> String {
+pub(super) fn fit(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
@@ -261,6 +265,15 @@ impl Palette {
             (Close, "Close tab", "Ctrl+W", "탭 닫기"),
             (Next, "Next tab", "Ctrl+N", "다음 탭"),
             (Previous, "Previous tab", "Ctrl+P", "이전 탭"),
+            (Recent, "Last viewed tab", "Alt+0", "recent 최근 탭 전환"),
+            (Duplicate, "Duplicate tab", "", "copy duplicate 탭 복제"),
+            (MoveLeft, "Move tab left", "Ctrl+Shift+PgUp", "왼쪽 탭 이동"),
+            (
+                MoveRight,
+                "Move tab right",
+                "Ctrl+Shift+PgDn",
+                "오른쪽 탭 이동",
+            ),
             (Reopen, "Reopen closed tab", "Alt+U", "닫은 탭 복원"),
             (
                 Unload,
@@ -287,7 +300,11 @@ impl Palette {
             (Help, "Show shortcuts", "F1", "도움말 단축키"),
             (Quit, "Quit TermGlide", "Ctrl+C", "종료"),
         ] {
-            if (command != Reopen || can_reopen) && (command != Unload || titles.len() > 1) {
+            if (command != Reopen || can_reopen)
+                && (!matches!(command, Unload | Recent) || titles.len() > 1)
+                && (command != MoveLeft || active > 0)
+                && (command != MoveRight || active + 1 < titles.len())
+            {
                 items.push(Item::new(command, title.into(), hint.into(), keywords));
             }
         }
@@ -298,6 +315,18 @@ impl Palette {
             query: AddressBar::default(),
             confirm_unload: false,
         }
+    }
+
+    pub(super) fn with_hosts<'a>(mut self, hosts: impl Iterator<Item = Option<&'a str>>) -> Self {
+        for (item, host) in self.items.iter_mut().zip(hosts) {
+            if let Some(host) = host
+                && matches!(item.command, Command::Switch(_))
+            {
+                item.search.push(' ');
+                item.search.push_str(&host.to_ascii_lowercase());
+            }
+        }
+        self
     }
 
     fn filter(&mut self) {
@@ -527,6 +556,17 @@ mod tests {
         assert!(out.starts_with(b"\x1b[24;1H"));
         assert!(out.ends_with(b"[+]\x1b[0m"));
         Ok(())
+    }
+
+    #[test]
+    fn search_can_use_a_host_absent_from_the_tab_title() {
+        let mut palette = Palette::new(&["Inbox".into(), "Docs".into()], 0, false)
+            .with_hosts([Some("example.org"), Some("guides.test")].into_iter());
+        palette.input(&InputEvent::Paste("guides.test".to_owned()), 8);
+        assert!(matches!(
+            palette.input(&key(KeyCode::Enter), 8),
+            PaletteAction::Run(Command::Switch(1))
+        ));
     }
 
     #[test]
