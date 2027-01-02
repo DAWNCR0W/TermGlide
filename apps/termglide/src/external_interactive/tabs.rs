@@ -37,6 +37,9 @@ struct Tab {
     url: Url,
     title: String,
     id: Option<String>,
+    // A target ID survives index shifts. Never restore a page from an old URL
+    // or pick another tab just because it now occupies the opener's slot.
+    opener: Option<String>,
     session: Option<String>,
     saved: Option<Controls>,
     zoom: Option<super::LayoutDensity>,
@@ -49,6 +52,7 @@ impl Tab {
             url,
             title: String::new(),
             id: None,
+            opener: None,
             session: None,
             saved: None,
             zoom: None,
@@ -143,6 +147,7 @@ impl Tabs {
         // stale session IDs must never cross into the replacement process.
         for tab in &mut self.entries {
             tab.id = None;
+            tab.opener = None;
             tab.session = None;
             tab.frozen = false;
         }
@@ -240,6 +245,14 @@ impl Tabs {
             .iter()
             .position(|tab| tab.id.as_deref() == Some(id))
     }
+
+    // Called only after the closing target has been removed. If the parent
+    // was itself closed or unloaded, prefer the adjacent tab as before.
+    fn after_close(&self, old: usize, opener: Option<&str>) -> usize {
+        opener
+            .and_then(|id| self.id_index(id))
+            .unwrap_or_else(|| old.min(self.entries.len().saturating_sub(1)))
+    }
 }
 
 impl State {
@@ -299,6 +312,7 @@ impl State {
     ) -> Result<Action, Error> {
         let pages = engine.cdp.page_targets().await?;
         let active_id = self.tabs.entries[self.tabs.active].id.clone();
+        let opener = self.tabs.entries[self.tabs.active].opener.clone();
         let old_index = self.tabs.active;
         self.tabs.entries.retain(|t| {
             t.id.as_ref()
@@ -327,6 +341,7 @@ impl State {
             };
             let mut tab = Tab::pending(url);
             tab.id = Some(page.target_id);
+            tab.opener = page.opener_id;
             tab.title = page.title.chars().take(256).collect();
             added = Some(self.tabs.entries.len());
             self.tabs.entries.push(tab);
@@ -337,7 +352,7 @@ impl State {
         self.tabs.active = current.unwrap_or(0);
         let index = added
             .or(current)
-            .unwrap_or(old_index.min(self.tabs.entries.len() - 1));
+            .unwrap_or_else(|| self.tabs.after_close(old_index, opener.as_deref()));
         // A background page may close itself without changing the tab strip's
         // height. Discard the palette's old index mapping in that case too.
         let dismissed = self.tabs.palette.take().is_some();
@@ -465,7 +480,9 @@ impl State {
             return Ok(Action::Controls);
         }
         let next = self.tabs.entries.len();
-        self.tabs.entries.push(Tab::pending(url));
+        let mut tab = Tab::pending(url);
+        tab.opener = self.tabs.entries[self.tabs.active].id.clone();
+        self.tabs.entries.push(tab);
         self.select_tab(engine, next, true, cancel, clock).await
     }
 
@@ -487,8 +504,8 @@ impl State {
         engine.cdp.close_page(&id).await?;
         self.tabs.retire(id);
         self.tabs.remember(self.target.clone());
-        self.tabs.entries.remove(old);
-        let index = old.min(self.tabs.entries.len() - 1);
+        let tab = self.tabs.entries.remove(old);
+        let index = self.tabs.after_close(old, tab.opener.as_deref());
         self.select_tab(engine, index, false, cancel, clock).await
     }
 }
@@ -694,6 +711,21 @@ pub(super) async fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_an_opener_uses_its_live_id_or_an_adjacent_tab() -> Result<(), Error> {
+        let url = Url::parse("https://example.org")?;
+        let mut tabs = Tabs::new(&url, &[url.to_string(), url.to_string()], false)?;
+        tabs.entries[0].id = Some("one".into());
+        tabs.entries[1].id = Some("two".into());
+        tabs.entries[2].id = Some("three".into());
+        assert_eq!(tabs.after_close(3, Some("two")), 1);
+        tabs.entries.remove(0);
+        assert_eq!(tabs.after_close(2, Some("two")), 0);
+        assert_eq!(tabs.after_close(2, Some("one")), 1);
+        assert_eq!(tabs.after_close(0, None), 0);
+        Ok(())
+    }
 
     #[test]
     fn unload_keeps_only_a_matching_and_reloadable_page_url() {

@@ -124,6 +124,8 @@ pub struct CdpProtocolError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageTarget {
     pub target_id: String,
+    /// Chrome target that opened this page, when it still has an opener.
+    pub opener_id: Option<String>,
     pub title: String,
     pub url: String,
 }
@@ -2169,8 +2171,14 @@ fn parse_page_targets(result: &Value, max_bytes: usize) -> Result<Vec<PageTarget
             .get("url")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        let opener_id = object
+            .get("openerId")
+            .and_then(Value::as_str)
+            .filter(|opener| *opener != id && validate_target_id(opener, max_bytes).is_ok())
+            .map(str::to_owned);
         pages.push(PageTarget {
             target_id: id,
+            opener_id,
             title: title.chars().filter(|ch| !ch.is_control()).collect(),
             url: url.to_owned(),
         });
@@ -3434,6 +3442,8 @@ mod tests {
         assert_eq!(pages[0].title, "한글");
         assert_eq!(pages[0].url, "https://example.com");
         assert_eq!(pages[1].target_id, "p3");
+        assert_eq!(pages[0].opener_id, None);
+        assert_eq!(pages[1].opener_id.as_deref(), Some("p1"));
         assert_eq!(super::first_page_id(&pages)?, "p3");
         assert_eq!(super::first_page_id(&pages[..1])?, "p1");
         assert!(super::first_page_id(&[]).is_err());
